@@ -45,8 +45,16 @@ declare -A ICONS=(
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/pdf-verify"
 CERT_DIR="$CONFIG_DIR/certs"
 NSS_DIR="$CONFIG_DIR/nssdb"
+OCSP_MODE_FILE="$CONFIG_DIR/ocsp_mode"
 OUT_DIR_DEFAULT="$PWD/verified_prints"
+OCSP_TIMEOUT="${PDF_OCSP_TIMEOUT:-20}"
 mkdir -p "$CERT_DIR" "$NSS_DIR"
+
+OCSP_MODE="online"
+if [[ -f "$OCSP_MODE_FILE" ]]; then
+    saved_mode=$(tr -d '[:space:]' < "$OCSP_MODE_FILE" 2>/dev/null || true)
+    [[ "$saved_mode" == "offline" || "$saved_mode" == "online" ]] && OCSP_MODE="$saved_mode"
+fi
 
 # ------------------------------------------------------------------------------
 # 2. Cleanup & Pre-flight Checks
@@ -186,6 +194,7 @@ run_python_engine() {
     local out_path="${3:-}"
     local password="${4:-}"
     local corner="${5:-bottom-right}"
+    local ocsp_mode="${6:-$OCSP_MODE}"
 
     PDF_MODE="$mode" \
     PDF_IN="$pdf_path" \
@@ -193,6 +202,8 @@ run_python_engine() {
     PDF_PASS="$password" \
     PDF_NSS_DIR="$NSS_DIR" \
     PDF_CORNER="$corner" \
+    PDF_OCSP_MODE="$ocsp_mode" \
+    PDF_OCSP_TIMEOUT="$OCSP_TIMEOUT" \
     python3 - <<'PYEOF'
 import json
 import os
@@ -209,6 +220,13 @@ PDF_OUT = os.environ.get("PDF_OUT", "")
 PDF_PASS = os.environ.get("PDF_PASS", "")
 NSS_DIR = Path(os.environ["PDF_NSS_DIR"])
 CORNER = os.environ.get("PDF_CORNER", "bottom-right")
+OCSP_MODE = os.environ.get("PDF_OCSP_MODE", "online").strip().lower()
+if OCSP_MODE not in ("online", "offline"):
+    OCSP_MODE = "online"
+try:
+    OCSP_TIMEOUT = max(5, int(os.environ.get("PDF_OCSP_TIMEOUT", "20")))
+except ValueError:
+    OCSP_TIMEOUT = 20
 
 
 def out_json(data, exit_code=0):
@@ -554,25 +572,12 @@ print("STAMP_COUNT:" + stampedVisible);
             pass
 
 
-def verify_with_pdfsig(path, password):
-    pdfsig_bin = shutil.which("pdfsig")
-    if not pdfsig_bin:
-        return None
-
-    cmd = [pdfsig_bin, "-no-ocsp", "-aia"]
-    if (NSS_DIR / "cert9.db").is_file() or (NSS_DIR / "cert8.db").is_file():
-        cmd.extend(["-nssdir", f"sql:{NSS_DIR}"])
-    if password:
-        cmd.extend(["-upw", password])
-    cmd.append(path)
-
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    output = (proc.stdout or "") + "\n" + (proc.stderr or "")
-
+def parse_pdfsig_output(output, ocsp_mode):
     if "does not contain any signatures" in output or "No signatures found" in output:
         return {
             "status": "NO_SIGNATURE",
             "engine": "pdfsig",
+            "ocsp_mode": ocsp_mode,
             "message": "No digital signature embedded in this PDF.",
             "signatures": [],
         }
@@ -583,6 +588,7 @@ def verify_with_pdfsig(path, password):
         return {
             "status": "ERROR",
             "engine": "pdfsig",
+            "ocsp_mode": ocsp_mode,
             "message": output.strip() or "pdfsig failed to inspect PDF.",
             "signatures": [],
         }
@@ -590,7 +596,9 @@ def verify_with_pdfsig(path, password):
     sig_results = []
     all_ok = True
     any_tampered = False
+    any_revoked = False
     any_untrusted = False
+    any_ocsp_unavailable = False
 
     for idx, blk in enumerate(sig_blocks, 1):
         signer = "Unknown"
@@ -609,11 +617,43 @@ def verify_with_pdfsig(path, password):
             elif line_s.startswith("- Certificate Validation:"):
                 cert_val = line_s.split(":", 1)[1].strip()
 
+        cert_val_l = cert_val.lower()
         intact_valid = "Signature is Valid" in sig_val
-        trusted = "Certificate is Trusted" in cert_val
+        revoked = (
+            "revoked" in cert_val_l
+            and "not revoked" not in cert_val_l
+            and "no revocation" not in cert_val_l
+        )
+        trusted = ("Certificate is Trusted" in cert_val) and not revoked
+
+        if ocsp_mode == "offline":
+            ocsp_status = "SKIPPED_OFFLINE"
+        elif revoked:
+            ocsp_status = "REVOKED"
+        elif any(
+            tok in cert_val_l
+            for tok in (
+                "ocsp",
+                "revocation",
+                "unable to verify",
+                "could not connect",
+                "network",
+                "timeout",
+                "timed out",
+            )
+        ):
+            ocsp_status = "UNAVAILABLE"
+            any_ocsp_unavailable = True
+        elif trusted:
+            ocsp_status = "CHECKED"
+        else:
+            ocsp_status = "UNKNOWN"
 
         if not intact_valid:
             any_tampered = True
+            all_ok = False
+        elif revoked:
+            any_revoked = True
             all_ok = False
         elif not trusted:
             any_untrusted = True
@@ -627,13 +667,22 @@ def verify_with_pdfsig(path, password):
             "intact": intact_valid,
             "valid": intact_valid,
             "trusted": trusted,
-            "revoked": False,
+            "revoked": revoked,
+            "ocsp_status": ocsp_status,
             "summary": f"{sig_val} | {cert_val}",
         })
 
     if all_ok:
         overall = "VERIFIED_TRUSTED"
-        msg = "All digital signatures are valid and trusted (via pdfsig/NSS)."
+        if ocsp_mode == "offline":
+            msg = "Valid & trusted locally (OCSP revocation check SKIPPED - offline mode)."
+        elif any_ocsp_unavailable:
+            msg = "Valid & trusted via NSS, but OCSP response was unavailable/inconclusive."
+        else:
+            msg = "All digital signatures are valid, trusted, and OCSP-checked (via pdfsig/NSS)."
+    elif any_revoked:
+        overall = "REVOKED_CERT"
+        msg = "Signer certificate has been REVOKED!"
     elif any_tampered:
         overall = "INVALID_SIGNATURE"
         msg = "Signature invalid or document modified after signing!"
@@ -647,15 +696,52 @@ def verify_with_pdfsig(path, password):
     return {
         "status": overall,
         "engine": "pdfsig",
+        "ocsp_mode": ocsp_mode,
         "message": msg,
         "signatures": sig_results,
     }
 
 
+def verify_with_pdfsig(path, password, ocsp_mode):
+    pdfsig_bin = shutil.which("pdfsig")
+    if not pdfsig_bin:
+        return None
+
+    cmd = [pdfsig_bin]
+    if ocsp_mode == "offline":
+        cmd.append("-no-ocsp")
+    else:
+        cmd.append("-aia")
+    if (NSS_DIR / "cert9.db").is_file() or (NSS_DIR / "cert8.db").is_file():
+        cmd.extend(["-nssdir", f"sql:{NSS_DIR}"])
+    if password:
+        cmd.extend(["-upw", password])
+    cmd.append(path)
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=OCSP_TIMEOUT if ocsp_mode == "online" else 30,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "status": "OCSP_TIMEOUT",
+            "engine": "pdfsig",
+            "ocsp_mode": ocsp_mode,
+            "message": f"Online OCSP/AIA verification timed out after {OCSP_TIMEOUT}s. Check internet or retry in Offline mode (--offline).",
+            "signatures": [],
+        }
+
+    output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    return parse_pdfsig_output(output, ocsp_mode)
+
+
 def main():
     check_pdf_access(PDF_IN, PDF_PASS)
 
-    verify_res = verify_with_pdfsig(PDF_IN, PDF_PASS)
+    verify_res = verify_with_pdfsig(PDF_IN, PDF_PASS, OCSP_MODE)
     if verify_res is None:
         out_json({
             "status": "MISSING_VERIFIER",
@@ -715,20 +801,28 @@ CYAN = "\033[36m"
 DIM = "\033[90m"
 RESET = "\033[0m"
 
-col = GREEN if status == "VERIFIED_TRUSTED" else (YELLOW if status == "UNTRUSTED_CA" else RED)
-icon = "✔" if status == "VERIFIED_TRUSTED" else ("" if status == "UNTRUSTED_CA" else "✖")
+col = GREEN if status == "VERIFIED_TRUSTED" else (YELLOW if status in ("UNTRUSTED_CA", "OCSP_TIMEOUT") else RED)
+icon = "✔" if status == "VERIFIED_TRUSTED" else ("" if status in ("UNTRUSTED_CA", "OCSP_TIMEOUT") else "✖")
+ocsp_mode = d.get("ocsp_mode", "online").upper()
+mode_col = CYAN if ocsp_mode == "ONLINE" else YELLOW
+mode_lbl = "ONLINE (OCSP + AIA)" if ocsp_mode == "ONLINE" else "OFFLINE (No OCSP - Revocation Skipped)"
 
 print(f"{col}{icon} Status  :{RESET} {col}{status}{RESET}")
+print(f"{mode_col}• Mode    :{RESET} {mode_col}{mode_lbl}{RESET}")
 print(f"{CYAN}ℹ Details :{RESET} {d.get('message')}")
 for idx, s in enumerate(d.get("signatures", []), 1):
     t_str = f"{GREEN}True{RESET}" if s.get("trusted") else f"{RED}False{RESET}"
     i_str = f"{GREEN}True{RESET}" if s.get("intact") else f"{RED}False{RESET}"
     v_str = f"{GREEN}True{RESET}" if s.get("valid") else f"{RED}False{RESET}"
+    r_val = s.get("revoked", False)
+    r_str = f"{RED}True{RESET}" if r_val else f"{GREEN}False{RESET}"
+    o_val = s.get("ocsp_status", "UNKNOWN")
+    o_col = GREEN if o_val == "CHECKED" else (RED if o_val == "REVOKED" else YELLOW)
     print(f"{DIM}• Signature #{idx} ({s.get('field')}){RESET}")
     print(f"  Signer  : {s.get('signer')}")
     print(f"  Issuer  : {s.get('issuer')}")
     print(f"  Time    : {s.get('time') or 'N/A'}")
-    print(f"  Checks  : Intact={i_str} | Valid={v_str} | Trusted={t_str}")
+    print(f"  Checks  : Intact={i_str} | Valid={v_str} | Trusted={t_str} | Revoked={r_str} | OCSP={o_col}{o_val}{RESET}")
 PYEOF
 }
 
@@ -737,11 +831,12 @@ run_pdf_with_password_retry() {
     local pdf_path="$2"
     local out_path="${3:-}"
     local corner="${4:-bottom-right}"
+    local ocsp_mode="${5:-$OCSP_MODE}"
     local pass=""
 
     while true; do
         local res
-        res=$(run_python_engine "$mode" "$pdf_path" "$out_path" "$pass" "$corner") || true
+        res=$(run_python_engine "$mode" "$pdf_path" "$out_path" "$pass" "$corner" "$ocsp_mode") || true
         local status
         status=$(json_field "$res" "d.get('status', 'ERROR')" 2>/dev/null || echo "ERROR")
 
@@ -757,6 +852,23 @@ run_pdf_with_password_retry() {
             return 0
         fi
     done
+}
+
+toggle_ocsp_mode() {
+    if [[ "$OCSP_MODE" == "online" ]]; then
+        OCSP_MODE="offline"
+    else
+        OCSP_MODE="online"
+    fi
+    printf '%s\n' "$OCSP_MODE" > "$OCSP_MODE_FILE"
+}
+
+ocsp_mode_label() {
+    if [[ "$OCSP_MODE" == "online" ]]; then
+        echo "ONLINE (OCSP + AIA)"
+    else
+        echo "OFFLINE (No OCSP)"
+    fi
 }
 
 ensure_cupsd_running() {
@@ -1005,6 +1117,20 @@ verify_and_stamp_single() {
 
     local status details
     status=$(json_field "$res" "d.get('status', 'ERROR')")
+    if [[ "$status" == "OCSP_TIMEOUT" && "$OCSP_MODE" == "online" ]]; then
+        details=$(display_verification_details "$res")
+        notify_box "${THEME[warning]}" "ONLINE OCSP TIMED OUT" "$details"
+        if gum confirm "Retry in Offline mode (skips OCSP revocation check)?"; then
+            if ! res=$(run_pdf_with_password_retry "stamp" "$pdf_path" "$out_pdf" "bottom-right" "offline"); then
+                pause_prompt
+                return
+            fi
+            status=$(json_field "$res" "d.get('status', 'ERROR')")
+        else
+            pause_prompt
+            return
+        fi
+    fi
     details=$(display_verification_details "$res")
 
     if [[ "$status" == "VERIFIED_TRUSTED" ]]; then
@@ -1012,6 +1138,8 @@ verify_and_stamp_single() {
         offer_print_or_open "$out_pdf"
     elif [[ "$status" == "UNTRUSTED_CA" ]]; then
         notify_box "${THEME[warning]}" "UNTRUSTED ROOT CA (Green Tick Blocked)" "$details"$'\n\n'"Import the Govt/CCA Root CA certificate into '$CERT_DIR' via 'Manage Trusted Root CAs'."
+    elif [[ "$status" == "REVOKED_CERT" ]]; then
+        notify_box "${THEME[error]}" "REVOKED CERTIFICATE (Green Tick Blocked)" "$details"
     else
         notify_box "${THEME[error]}" "VERIFICATION FAILED ($status)" "$details"
     fi
@@ -1034,12 +1162,28 @@ quick_verify_only() {
 
     local status details
     status=$(json_field "$res" "d.get('status', 'ERROR')")
+    if [[ "$status" == "OCSP_TIMEOUT" && "$OCSP_MODE" == "online" ]]; then
+        details=$(display_verification_details "$res")
+        notify_box "${THEME[warning]}" "ONLINE OCSP TIMED OUT" "$details"
+        if gum confirm "Retry in Offline mode (skips OCSP revocation check)?"; then
+            if ! res=$(run_pdf_with_password_retry "verify" "$pdf_path" "" "bottom-right" "offline"); then
+                pause_prompt
+                return
+            fi
+            status=$(json_field "$res" "d.get('status', 'ERROR')")
+        else
+            pause_prompt
+            return
+        fi
+    fi
     details=$(display_verification_details "$res")
 
     if [[ "$status" == "VERIFIED_TRUSTED" ]]; then
         notify_box "${THEME[success]}" "SIGNATURE VALID & TRUSTED" "$details"
     elif [[ "$status" == "UNTRUSTED_CA" ]]; then
         notify_box "${THEME[warning]}" "UNTRUSTED ROOT CA" "$details"
+    elif [[ "$status" == "REVOKED_CERT" ]]; then
+        notify_box "${THEME[error]}" "REVOKED CERTIFICATE" "$details"
     else
         notify_box "${THEME[error]}" "NOT VERIFIED ($status)" "$details"
     fi
@@ -1241,19 +1385,64 @@ manage_trusted_certs() {
 # ------------------------------------------------------------------------------
 # 7. Main Entry Point
 # ------------------------------------------------------------------------------
+print_usage() {
+    cat <<'EOF'
+Usage: pdf-verify-print.sh [options] [file.pdf]
+
+Options:
+  --online    Use online verification (OCSP revocation check + AIA) [default]
+  --offline   Use offline verification (skip OCSP & AIA; local NSS DB only)
+  -h, --help  Show this help message
+
+Environment:
+  PDF_OCSP_TIMEOUT   Timeout in seconds for online OCSP/AIA check (default: 20)
+EOF
+}
+
 main() {
+    local cli_pdf=""
+    local cli_ocsp_override=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --online)
+                cli_ocsp_override="online"
+                shift
+                ;;
+            --offline)
+                cli_ocsp_override="offline"
+                shift
+                ;;
+            -h|--help)
+                print_usage
+                exit 0
+                ;;
+            *)
+                if [[ -z "$cli_pdf" && -f "$1" ]]; then
+                    cli_pdf="$1"
+                else
+                    echo "Unknown option or missing file: $1" >&2
+                    print_usage >&2
+                    exit 1
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    [[ -n "$cli_ocsp_override" ]] && OCSP_MODE="$cli_ocsp_override"
+
     ensure_gum
     auto_bootstrap_trust_store
 
-    # Allow direct CLI usage: ./pdf-verify-print.sh myfile.pdf
-    if [[ $# -ge 1 && -f "$1" ]]; then
-        local in_pdf="$1"
+    # Allow direct CLI usage: ./pdf-verify-print.sh [--online|--offline] myfile.pdf
+    if [[ -n "$cli_pdf" ]]; then
+        local in_pdf="$cli_pdf"
         local bn
         bn="$(basename "$in_pdf" .pdf)"
         bn="${bn%.PDF}"
         local out_pdf="$OUT_DIR_DEFAULT/${bn}_verified_print.pdf"
         local res
-        res=$(run_pdf_with_password_retry "stamp" "$in_pdf" "$out_pdf" "bottom-right") || exit 1
+        res=$(run_pdf_with_password_retry "stamp" "$in_pdf" "$out_pdf" "bottom-right" "$OCSP_MODE") || exit 1
         display_verification_details "$res"
         if [[ "$(json_field "$res" "d.get('status')")" == "VERIFIED_TRUSTED" ]]; then
             echo "Saved: $out_pdf"
@@ -1265,9 +1454,16 @@ main() {
 
     while true; do
         draw_header
+        local mode_btn
+        if [[ "$OCSP_MODE" == "online" ]]; then
+            mode_btn="${ICONS[sync]}Switch Mode: OFFLINE (Fast / No OCSP)"
+        else
+            mode_btn="${ICONS[sync]}Switch Mode: ONLINE (Live OCSP Check)"
+        fi
+
         local selection choice
         selection=$(gum choose \
-            --header="Select Action:" \
+            --header="Select Action  [Mode: $(ocsp_mode_label)]:" \
             --cursor="${ICONS[cursor]}" \
             --cursor.foreground="${THEME[accent]}" \
             --item.foreground="${THEME[text]}" \
@@ -1275,6 +1471,7 @@ main() {
             "${ICONS[pdf]}Verify & Create Green-Tick Print PDF" \
             "${ICONS[folder]}Batch Verify Folder (Multiple PDFs)" \
             "${ICONS[shield]}Quick Verify Only (Check Status)" \
+            "$mode_btn" \
             "${ICONS[cert]}Manage Trusted Root CAs (CCA / Govt)" \
             "${ICONS[print]}Wi-Fi Printer Setup (CUPS / Epson)" \
             "${ICONS[pkg]}Install / Check Required Packages" \
@@ -1287,6 +1484,7 @@ main() {
             "Verify & Create Green-Tick Print PDF") verify_and_stamp_single ;;
             "Batch Verify Folder (Multiple PDFs)")  batch_verify_folder ;;
             "Quick Verify Only (Check Status)")     quick_verify_only ;;
+            "Switch Mode:"*)                        toggle_ocsp_mode ;;
             "Manage Trusted Root CAs (CCA / Govt)") manage_trusted_certs ;;
             "Wi-Fi Printer Setup (CUPS / Epson)")   setup_wifi_printer ;;
             "Install / Check Required Packages")    install_dependencies ;;
