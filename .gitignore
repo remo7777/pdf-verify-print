@@ -1,0 +1,4 @@
+verified_prints/
+*.log
+.DS_Store
+__pycache__/

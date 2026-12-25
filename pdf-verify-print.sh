@@ -1,0 +1,1294 @@
+#!/data/data/com.termux/files/usr/bin/env bash
+# ==============================================================================
+# pdf-verify-print.sh - PDF Signature Verifier & Green-Tick Print PDF Generator
+# Built with Gum UI for Termux (verifies digital signature before stamping)
+# ==============================================================================
+
+set -Eeuo pipefail
+
+# ------------------------------------------------------------------------------
+# 1. Configuration & Theme (Dracula Palette)
+# ------------------------------------------------------------------------------
+declare -A THEME=(
+    [primary]="#bd93f9"
+    [secondary]="#6272a4"
+    [accent]="#ff79c6"
+    [text]="#f8f8f2"
+    [info]="#8be9fd"
+    [success]="#50fa7b"
+    [warning]="#f1fa8c"
+    [error]="#ff5555"
+)
+
+declare -A ICONS=(
+    [cursor]=" "
+    [pdf]="󰈦 "
+    [shield]="󰒃 "
+    [check]="✔"
+    [cross]="✖"
+    [warn]=""
+    [info]="ℹ"
+    [folder]="󰉋 "
+    [print]="󰐪 "
+    [cert]="󰄤 "
+    [pkg]=" "
+    [down]=" "
+    [sync]="󰑓 "
+    [list]="󰕸 "
+    [back]="󰊕 "
+    [exit]="󰅚 "
+)
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/pdf-verify"
+CERT_DIR="$CONFIG_DIR/certs"
+NSS_DIR="$CONFIG_DIR/nssdb"
+OUT_DIR_DEFAULT="$PWD/verified_prints"
+mkdir -p "$CERT_DIR" "$NSS_DIR"
+
+# ------------------------------------------------------------------------------
+# 2. Cleanup & Pre-flight Checks
+# ------------------------------------------------------------------------------
+cleanup_on_exit() {
+    tput cnorm 2>/dev/null || printf "\033[?25h" || true
+}
+trap cleanup_on_exit EXIT SIGINT SIGTERM
+
+ensure_gum() {
+    if command -v gum >/dev/null 2>&1; then
+        return 0
+    fi
+    echo -e "\e[33m[!] 'gum' is required for the UI but is not installed.\e[0m"
+    read -r -p "Install 'gum' via pkg now? [y/N]: " ans
+    if [[ "${ans,,}" == "y" ]]; then
+        pkg update -y && pkg install -y gum
+    else
+        echo "Cannot continue without 'gum'. Run: pkg install gum"
+        exit 1
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# 3. UI Helpers
+# ------------------------------------------------------------------------------
+draw_header() {
+    clear 2>/dev/null || true
+    local cols
+    cols=$(tput cols 2>/dev/null || echo 60)
+    local sep
+    sep=$(printf '━%.0s' $(seq 1 "$cols"))
+
+    if command -v figlet >/dev/null 2>&1; then
+        local fig_out
+        fig_out=$(figlet -w "$cols" "PDF Verify" 2>/dev/null || figlet "PDF Verify" 2>/dev/null || true)
+        if [[ -n "$fig_out" ]]; then
+            if command -v lolcat >/dev/null 2>&1; then
+                printf '%s\n' "$fig_out" | lolcat -f 2>/dev/null || printf '\e[38;2;189;147;249m%s\e[0m\n' "$fig_out"
+            else
+                printf '\e[38;2;189;147;249m%s\e[0m\n' "$fig_out"
+            fi
+        fi
+    else
+        echo -e "\e[1;38;2;189;147;249m  ${ICONS[shield]} PDF VERIFY & PRINT\e[0m"
+    fi
+
+    echo -e "\e[38;2;139;233;253m${ICONS[shield]}PDF Signature Verifier & Green-Tick Print Tool\e[0m"
+    echo -e "\e[38;2;98;114;164m${sep}\e[0m"
+}
+
+notify_box() {
+    local color="$1"
+    local title="$2"
+    local body="${3:-}"
+    local icon="${ICONS[info]}"
+    [[ "$color" == "${THEME[success]}" ]] && icon="${ICONS[check]}"
+    [[ "$color" == "${THEME[warning]}" ]] && icon="${ICONS[warn]}"
+    [[ "$color" == "${THEME[error]}" ]]   && icon="${ICONS[cross]}"
+
+    echo ""
+    gum style --foreground="$color" --bold "$icon  $title"
+    if [[ -n "$body" ]]; then
+        printf '%s\n' "$body"
+    fi
+    echo ""
+}
+
+clean_selection() {
+    echo "$1" | sed 's/^[^[:alnum:]]*//'
+}
+
+is_cancelled() {
+    local val="${1:-}"
+    [[ -z "$val" ]] || [[ "$val" == *"nothing selected"* ]] || [[ "$val" == *"cancelled"* ]]
+}
+
+pause_prompt() {
+    echo ""
+    read -r -p "Press [Enter] to continue..."
+}
+
+# ------------------------------------------------------------------------------
+# 4. Dependency Installer & Checker
+# ------------------------------------------------------------------------------
+install_dependencies() {
+    draw_header
+    echo "Checking native Termux dependencies (no pip required)..."
+    echo ""
+
+    local pkg_list=(python openssl-tool poppler nss-utils mupdf-tools figlet fzf fd ca-certificates gum)
+    for p in "${pkg_list[@]}"; do
+        local cmd="$p"
+        [[ "$p" == "openssl-tool" ]] && cmd="openssl"
+        [[ "$p" == "poppler" ]] && cmd="pdfsig"
+        [[ "$p" == "nss-utils" ]] && cmd="certutil"
+        [[ "$p" == "mupdf-tools" ]] && cmd="mutool"
+        [[ "$p" == "python" ]] && cmd="python3"
+
+        if [[ "$p" == "ca-certificates" ]]; then
+            if [[ -f "${PREFIX:-/usr}/etc/tls/cert.pem" ]]; then
+                echo -e "\e[32m[✔]\e[0m $p already installed"
+                continue
+            fi
+        elif command -v "$cmd" >/dev/null 2>&1; then
+            echo -e "\e[32m[✔]\e[0m $p already installed"
+            continue
+        fi
+
+        if gum confirm "Install missing Termux package '$p'?"; then
+            gum spin --spinner="points" --title=" Installing $p..." -- pkg install -y "$p" || {
+                notify_box "${THEME[error]}" "Failed to install $p"
+            }
+        fi
+    done
+
+    echo ""
+    if command -v lp >/dev/null 2>&1 && command -v cupsd >/dev/null 2>&1; then
+        echo -e "\e[32m[✔]\e[0m CUPS ('cups') already installed for Wi-Fi printing"
+    elif gum confirm "Install 'cups' for direct Wi-Fi printer (Epson L6270 / IPP) printing?"; then
+        gum spin --spinner="points" --title=" Installing cups..." -- pkg install -y cups || {
+            notify_box "${THEME[error]}" "Failed to install cups"
+        }
+    fi
+
+    notify_box "${THEME[success]}" "Dependency check finished!"
+    pause_prompt
+}
+
+# ------------------------------------------------------------------------------
+# 5. Embedded Python Engine: Real Verification + Vector Green-Tick Stamping
+# ------------------------------------------------------------------------------
+run_python_engine() {
+    local mode="$1"       # verify | stamp
+    local pdf_path="$2"
+    local out_path="${3:-}"
+    local password="${4:-}"
+    local corner="${5:-bottom-right}"
+
+    PDF_MODE="$mode" \
+    PDF_IN="$pdf_path" \
+    PDF_OUT="$out_path" \
+    PDF_PASS="$password" \
+    PDF_NSS_DIR="$NSS_DIR" \
+    PDF_CORNER="$corner" \
+    python3 - <<'PYEOF'
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+MODE = os.environ["PDF_MODE"]
+PDF_IN = os.environ["PDF_IN"]
+PDF_OUT = os.environ.get("PDF_OUT", "")
+PDF_PASS = os.environ.get("PDF_PASS", "")
+NSS_DIR = Path(os.environ["PDF_NSS_DIR"])
+CORNER = os.environ.get("PDF_CORNER", "bottom-right")
+
+
+def out_json(data, exit_code=0):
+    print(json.dumps(data, ensure_ascii=False))
+    sys.exit(exit_code)
+
+
+def check_pdf_access(path, password):
+    pdfinfo_bin = shutil.which("pdfinfo")
+    if pdfinfo_bin:
+        cmd = [pdfinfo_bin]
+        if password:
+            cmd.extend(["-upw", password])
+        cmd.append(path)
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        err = (proc.stderr or "") + "\n" + (proc.stdout or "")
+        if "Incorrect password" in err:
+            if not password:
+                out_json({"status": "PASSWORD_REQUIRED", "message": "PDF is password-protected."})
+            out_json({"status": "WRONG_PASSWORD", "message": "Incorrect PDF password."})
+
+
+def stamp_with_mutool(in_path, out_path, password, sig_results, corner):
+    mutool_bin = shutil.which("mutool")
+    if not mutool_bin:
+        return None
+
+    js_code = r"""
+function pdfEscape(text) {
+    var s = String(text || "");
+    var out = "";
+    for (var i = 0; i < s.length; i++) {
+        var ch = s.charCodeAt(i);
+        var c = s.charAt(i);
+        if (ch < 32 || ch > 255) c = "?";
+        if (c === "\\" || c === "(" || c === ")") out += "\\";
+        out += c;
+    }
+    return out;
+}
+
+function fitText(text, maxWidth, fontSize) {
+    var avgCharW = fontSize * 0.48;
+    var maxChars = Math.max(6, Math.floor(maxWidth / Math.max(avgCharW, 1.0)));
+    var s = String(text || "");
+    if (s.length <= maxChars) return s;
+    return s.substring(0, maxChars - 3) + "...";
+}
+
+function buildStampStream(x, y, w, h, signer, sigTime) {
+    if (w < 90) w = 175;
+    if (h < 34) h = 46;
+
+    var pad = Math.max(3.0, Math.min(w, h) * 0.08);
+    var badgeD = Math.min(h - 2 * pad, w * 0.18, 28.0);
+    var cx = x + pad + badgeD / 2.0;
+    var cy = y + h / 2.0;
+    var r = badgeD / 2.0;
+    var k = 0.5522847498 * r;
+
+    var textX = x + pad * 2 + badgeD;
+    var textW = Math.max(40.0, (x + w - pad) - textX);
+    var titleFs = Math.max(5.5, Math.min(10.5, h * 0.18, textW / 8.5));
+    var bodyFs = Math.max(4.2, Math.min(w <= 130 ? 6.2 : 7.2, h * 0.115));
+
+    var line1 = fitText("Signature Valid", textW, titleFs);
+    var line2 = fitText(w <= 130 ? (signer || "Verified") : ("Signed by: " + (signer || "Verified")), textW, bodyFs);
+    var line3 = fitText(sigTime ? (w <= 130 ? sigTime : ("Date: " + sigTime)) : "Digitally Verified", textW, bodyFs);
+    var line4 = fitText(w <= 130 ? "Verified Print Copy" : "Status: Verified Print Copy", textW, bodyFs);
+
+    var topY = y + h - pad - titleFs;
+    var step = (h - 2 * pad - titleFs) / 3.2;
+
+    var cmds = [
+        "q",
+        "1 1 1 rg",
+        x.toFixed(2) + " " + y.toFixed(2) + " " + w.toFixed(2) + " " + h.toFixed(2) + " re f",
+        "0.086 0.639 0.290 RG 0.9 w",
+        x.toFixed(2) + " " + y.toFixed(2) + " " + w.toFixed(2) + " " + h.toFixed(2) + " re S",
+        "0.086 0.639 0.290 rg",
+        cx.toFixed(2) + " " + (cy + r).toFixed(2) + " m",
+        (cx + k).toFixed(2) + " " + (cy + r).toFixed(2) + " " + (cx + r).toFixed(2) + " " + (cy + k).toFixed(2) + " " + (cx + r).toFixed(2) + " " + cy.toFixed(2) + " c",
+        (cx + r).toFixed(2) + " " + (cy - k).toFixed(2) + " " + (cx + k).toFixed(2) + " " + (cy - r).toFixed(2) + " " + cx.toFixed(2) + " " + (cy - r).toFixed(2) + " c",
+        (cx - k).toFixed(2) + " " + (cy - r).toFixed(2) + " " + (cx - r).toFixed(2) + " " + (cy - k).toFixed(2) + " " + (cx - r).toFixed(2) + " " + cy.toFixed(2) + " c",
+        (cx - r).toFixed(2) + " " + (cy + k).toFixed(2) + " " + (cx - k).toFixed(2) + " " + (cy + r).toFixed(2) + " " + cx.toFixed(2) + " " + (cy + r).toFixed(2) + " c",
+        "f",
+        "1 1 1 RG 1 J 1 j",
+        Math.max(1.4, r * 0.22).toFixed(2) + " w",
+        (cx - r * 0.45).toFixed(2) + " " + (cy - r * 0.02).toFixed(2) + " m",
+        (cx - r * 0.12).toFixed(2) + " " + (cy - r * 0.36).toFixed(2) + " l",
+        (cx + r * 0.48).toFixed(2) + " " + (cy + r * 0.35).toFixed(2) + " l",
+        "S",
+        "BT",
+        "0.086 0.639 0.290 rg",
+        "/TVF2 " + titleFs.toFixed(2) + " Tf",
+        textX.toFixed(2) + " " + topY.toFixed(2) + " Td",
+        "(" + pdfEscape(line1) + ") Tj",
+        "ET",
+        "BT",
+        "0.15 0.16 0.20 rg",
+        "/TVF1 " + bodyFs.toFixed(2) + " Tf",
+        textX.toFixed(2) + " " + (topY - step).toFixed(2) + " Td",
+        "(" + pdfEscape(line2) + ") Tj",
+        "0 -" + step.toFixed(2) + " Td",
+        "(" + pdfEscape(line3) + ") Tj",
+        "0 -" + step.toFixed(2) + " Td",
+        "(" + pdfEscape(line4) + ") Tj",
+        "ET",
+        "Q"
+    ];
+    return cmds.join("\n") + "\n";
+}
+
+function isSigAnnot(a) {
+    if (!a) return false;
+    if (String(a.Subtype) !== "/Widget") return false;
+    if (String(a.FT) === "/Sig") return true;
+    if (a.Parent && String(a.Parent.FT) === "/Sig") return true;
+    return false;
+}
+
+function buildCheckmarkIconStream(bbox) {
+    var bx0 = 0, by0 = 0, bx1 = 100, by1 = 100;
+    if (bbox && bbox.length === 4) {
+        bx0 = Number(bbox[0]); by0 = Number(bbox[1]);
+        bx1 = Number(bbox[2]); by1 = Number(bbox[3]);
+    }
+    var bw = Math.max(1, bx1 - bx0);
+    var bh = Math.max(1, by1 - by0);
+    function px(u) { return (bx0 + u * bw).toFixed(2); }
+    function py(v) { return (by0 + v * bh).toFixed(2); }
+
+    return [
+        "q",
+        "0.22 0.80 0.38 rg",
+        "0.08 0.52 0.20 RG",
+        Math.max(1.2, Math.min(bw, bh) * 0.018).toFixed(2) + " w",
+        "1 J 1 j",
+        px(0.10) + " " + py(0.48) + " m",
+        px(0.36) + " " + py(0.14) + " l",
+        px(0.90) + " " + py(0.86) + " l",
+        px(0.80) + " " + py(0.92) + " l",
+        px(0.36) + " " + py(0.34) + " l",
+        px(0.20) + " " + py(0.56) + " l",
+        "h",
+        "B",
+        "Q"
+    ].join("\n") + "\n";
+}
+
+function tryUpdateAdobeAppearance(doc, page, annot, lx, by, w, h, stampIdx) {
+    if (!annot.AP || !annot.AP.N) return null;
+    var apN = annot.AP.N;
+    var frm = (apN.Resources && apN.Resources.XObject && apN.Resources.XObject.FRM)
+        ? apN.Resources.XObject.FRM
+        : apN;
+
+    if (!frm || !frm.Resources || !frm.Resources.XObject || !frm.Resources.XObject.n2) {
+        return null;
+    }
+
+    var xobjs = frm.Resources.XObject;
+    if (xobjs.n1) {
+        var n1 = xobjs.n1;
+        n1.writeStream(buildCheckmarkIconStream(n1.BBox));
+    } else if (xobjs.n3) {
+        var n3 = xobjs.n3;
+        n3.writeStream(buildCheckmarkIconStream(n3.BBox));
+    }
+
+    function replaceUnverifiedLabel(xobj, addGreenColor) {
+        if (!xobj) return;
+        var s = "";
+        try { s = xobj.readStream().asString(); } catch (e) { s = ""; }
+        if (!s) return;
+        var updated = s
+            .replace(/\(Signature Not Verified\)/gi, "(Signature Valid)")
+            .replace(/\(Signature Validity Unknown\)/gi, "(Signature Valid)")
+            .replace(/\(Not Verified\)/gi, "(Signature Valid)")
+            .replace(/\(Validity Unknown\)/gi, "(Signature Valid)");
+        if (updated !== s) {
+            if (addGreenColor) {
+                updated = updated.replace(/\bBT\b/, "BT\n0.06 0.52 0.18 rg");
+            }
+            xobj.writeStream(updated);
+        }
+    }
+
+    replaceUnverifiedLabel(xobjs.n4, true);
+    replaceUnverifiedLabel(xobjs.n2, false);
+
+    if (!page.Resources) page.Resources = doc.newDictionary();
+    if (!page.Resources.XObject) page.Resources.XObject = doc.newDictionary();
+    var xname = "TVAP" + stampIdx;
+    page.Resources.XObject[xname] = apN;
+
+    var apBBox = apN.BBox;
+    var bx0 = 0, by0 = 0, bx1 = w, by1 = h;
+    if (apBBox && apBBox.length === 4) {
+        bx0 = Number(apBBox[0]); by0 = Number(apBBox[1]);
+        bx1 = Number(apBBox[2]); by1 = Number(apBBox[3]);
+    }
+    var bw = bx1 - bx0, bh = by1 - by0;
+    var sx = bw ? (w / bw) : 1.0;
+    var sy = bh ? (h / bh) : 1.0;
+    var tx = lx - bx0 * sx;
+    var ty = by - by0 * sy;
+
+    return "q " + sx.toFixed(4) + " 0 0 " + sy.toFixed(4) + " " + tx.toFixed(2) + " " + ty.toFixed(2) + " cm /" + xname + " Do Q\n";
+}
+
+function appendStampToPage(doc, page, font1, font2, streamText) {
+    if (!page.Resources) page.Resources = doc.newDictionary();
+    if (!page.Resources.Font) page.Resources.Font = doc.newDictionary();
+    page.Resources.Font.TVF1 = font1;
+    page.Resources.Font.TVF2 = font2;
+
+    var qStart = doc.addStream("q\n", {});
+    var qEnd = doc.addStream("\nQ\n" + streamText, {});
+    var arr = doc.newArray();
+    if (page.Contents) {
+        arr.push(qStart);
+        if (page.Contents.isArray()) {
+            for (var c = 0; c < page.Contents.length; c++) arr.push(page.Contents[c]);
+        } else {
+            arr.push(page.Contents);
+        }
+        arr.push(qEnd);
+    } else {
+        arr.push(doc.addStream(streamText, {}));
+    }
+    page.Contents = arr;
+}
+
+var inPath = scriptArgs[0];
+var outPath = scriptArgs[1];
+var pass = scriptArgs[2] || "";
+var sigResults = JSON.parse(scriptArgs[3] || "[]");
+var corner = scriptArgs[4] || "bottom-right";
+
+var doc = new PDFDocument(inPath);
+if (doc.needsPassword()) {
+    if (!doc.authenticatePassword(pass)) {
+        throw new Error("Password authentication failed in mutool.");
+    }
+}
+
+var font1 = doc.addSimpleFont(new Font("Helvetica"));
+var font2 = doc.addSimpleFont(new Font("Helvetica-Bold"));
+
+var root = doc.getTrailer().Root;
+if (root && root.AcroForm) {
+    delete root.AcroForm;
+}
+
+var defaultSigner = sigResults.length > 0 ? sigResults[0].signer : "Verified Signer";
+var defaultTime = sigResults.length > 0 ? sigResults[0].time : "";
+var stampedVisible = 0;
+var pageCount = doc.countPages();
+
+for (var pIdx = 0; pIdx < pageCount; pIdx++) {
+    var page = doc.findPage(pIdx);
+    var streamChunk = "";
+    if (page.Annots) {
+        var kept = doc.newArray();
+        for (var j = 0; j < page.Annots.length; j++) {
+            var annot = page.Annots[j];
+            if (isSigAnnot(annot)) {
+                var rect = annot.Rect;
+                if (rect && rect.length === 4) {
+                    var x1 = Number(rect[0]), y1 = Number(rect[1]);
+                    var x2 = Number(rect[2]), y2 = Number(rect[3]);
+                    var lx = Math.min(x1, x2), rx = Math.max(x1, x2);
+                    var by = Math.min(y1, y2), ty = Math.max(y1, y2);
+                    var w = rx - lx, h = ty - by;
+                    if (w > 10 && h > 10) {
+                        var signer = defaultSigner;
+                        var stime = defaultTime;
+                        if (stampedVisible < sigResults.length) {
+                            signer = sigResults[stampedVisible].signer || defaultSigner;
+                            stime = sigResults[stampedVisible].time || defaultTime;
+                        }
+                        var preserved = tryUpdateAdobeAppearance(doc, page, annot, lx, by, w, h, stampedVisible);
+                        if (preserved !== null) {
+                            streamChunk += preserved;
+                        } else {
+                            streamChunk += buildStampStream(lx, by, w, h, signer, stime);
+                        }
+                        stampedVisible++;
+                    }
+                }
+                continue;
+            }
+            kept.push(annot);
+        }
+        if (kept.length > 0) page.Annots = kept;
+        else delete page.Annots;
+    }
+    if (streamChunk.length > 0) {
+        appendStampToPage(doc, page, font1, font2, streamChunk);
+    }
+}
+
+if (stampedVisible === 0 && pageCount > 0) {
+    var lastPage = doc.findPage(pageCount - 1);
+    var mb = lastPage.MediaBox;
+    var mx0 = Number(mb[0]), my0 = Number(mb[1]);
+    var mx1 = Number(mb[2]), my1 = Number(mb[3]);
+    var bw = 185.0, bh = 50.0, margin = 24.0;
+    var bx = mx1 - bw - margin, by = my0 + margin;
+    if (corner === "bottom-left") { bx = mx0 + margin; by = my0 + margin; }
+    else if (corner === "top-right") { bx = mx1 - bw - margin; by = my1 - bh - margin; }
+    else if (corner === "top-left") { bx = mx0 + margin; by = my1 - bh - margin; }
+    appendStampToPage(doc, lastPage, font1, font2, buildStampStream(bx, by, bw, bh, defaultSigner, defaultTime));
+    stampedVisible = 1;
+}
+
+doc.save(outPath, "decrypt,garbage");
+print("STAMP_COUNT:" + stampedVisible);
+"""
+
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as tf:
+        tf.write(js_code)
+        js_path = tf.name
+
+    try:
+        proc = subprocess.run(
+            [mutool_bin, "run", js_path, in_path, out_path, password or "", json.dumps(sig_results), corner],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or proc.stdout or "mutool run failed").strip())
+        for line in (proc.stdout or "").splitlines():
+            if line.startswith("STAMP_COUNT:"):
+                return int(line.split(":", 1)[1].strip())
+        return 1
+    finally:
+        try:
+            os.unlink(js_path)
+        except OSError:
+            pass
+
+
+def verify_with_pdfsig(path, password):
+    pdfsig_bin = shutil.which("pdfsig")
+    if not pdfsig_bin:
+        return None
+
+    cmd = [pdfsig_bin, "-no-ocsp", "-aia"]
+    if (NSS_DIR / "cert9.db").is_file() or (NSS_DIR / "cert8.db").is_file():
+        cmd.extend(["-nssdir", f"sql:{NSS_DIR}"])
+    if password:
+        cmd.extend(["-upw", password])
+    cmd.append(path)
+
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+
+    if "does not contain any signatures" in output or "No signatures found" in output:
+        return {
+            "status": "NO_SIGNATURE",
+            "engine": "pdfsig",
+            "message": "No digital signature embedded in this PDF.",
+            "signatures": [],
+        }
+
+    blocks = re.split(r"Signature #\d+:\s*", output)
+    sig_blocks = [b for b in blocks[1:] if b.strip()]
+    if not sig_blocks:
+        return {
+            "status": "ERROR",
+            "engine": "pdfsig",
+            "message": output.strip() or "pdfsig failed to inspect PDF.",
+            "signatures": [],
+        }
+
+    sig_results = []
+    all_ok = True
+    any_tampered = False
+    any_untrusted = False
+
+    for idx, blk in enumerate(sig_blocks, 1):
+        signer = "Unknown"
+        sig_time = ""
+        sig_val = ""
+        cert_val = ""
+
+        for line in blk.splitlines():
+            line_s = line.strip()
+            if line_s.startswith("- Signer Certificate Common Name:"):
+                signer = line_s.split(":", 1)[1].strip() or "Unknown"
+            elif line_s.startswith("- Signing Time:"):
+                sig_time = line_s.split(":", 1)[1].strip()
+            elif line_s.startswith("- Signature Validation:"):
+                sig_val = line_s.split(":", 1)[1].strip()
+            elif line_s.startswith("- Certificate Validation:"):
+                cert_val = line_s.split(":", 1)[1].strip()
+
+        intact_valid = "Signature is Valid" in sig_val
+        trusted = "Certificate is Trusted" in cert_val
+
+        if not intact_valid:
+            any_tampered = True
+            all_ok = False
+        elif not trusted:
+            any_untrusted = True
+            all_ok = False
+
+        sig_results.append({
+            "field": f"Signature #{idx}",
+            "signer": signer,
+            "issuer": cert_val or "NSS Trust Store",
+            "time": sig_time,
+            "intact": intact_valid,
+            "valid": intact_valid,
+            "trusted": trusted,
+            "revoked": False,
+            "summary": f"{sig_val} | {cert_val}",
+        })
+
+    if all_ok:
+        overall = "VERIFIED_TRUSTED"
+        msg = "All digital signatures are valid and trusted (via pdfsig/NSS)."
+    elif any_tampered:
+        overall = "INVALID_SIGNATURE"
+        msg = "Signature invalid or document modified after signing!"
+    elif any_untrusted:
+        overall = "UNTRUSTED_CA"
+        msg = "Signature valid, but Root CA is not trusted in NSS DB."
+    else:
+        overall = "INVALID_SIGNATURE"
+        msg = "Verification failed."
+
+    return {
+        "status": overall,
+        "engine": "pdfsig",
+        "message": msg,
+        "signatures": sig_results,
+    }
+
+
+def main():
+    check_pdf_access(PDF_IN, PDF_PASS)
+
+    verify_res = verify_with_pdfsig(PDF_IN, PDF_PASS)
+    if verify_res is None:
+        out_json({
+            "status": "MISSING_VERIFIER",
+            "message": "pdfsig (poppler) is not installed. Run: pkg install poppler",
+        }, 3)
+
+    if MODE == "verify":
+        out_json(verify_res)
+
+    if MODE == "stamp":
+        if verify_res["status"] != "VERIFIED_TRUSTED":
+            # Never stamp a green tick on unverified/untrusted PDFs
+            out_json(verify_res, 0)
+
+        if not shutil.which("mutool"):
+            out_json({
+                "status": "ERROR",
+                "message": "Signature verified, but 'mutool' (pkg install mupdf-tools) is required to create the green-tick print PDF.",
+                "signatures": verify_res.get("signatures", []),
+            }, 2)
+
+        try:
+            count = stamp_with_mutool(
+                PDF_IN, PDF_OUT, PDF_PASS, verify_res["signatures"], CORNER
+            )
+        except Exception as exc:
+            out_json({"status": "ERROR", "message": f"Stamping error: {exc}"}, 1)
+
+        verify_res["output_pdf"] = PDF_OUT
+        verify_res["stamps_applied"] = count
+        out_json(verify_res, 0)
+
+
+main()
+PYEOF
+}
+
+# ------------------------------------------------------------------------------
+# 6. Helper Workflows: Verify, Stamp, Print, CA Manager
+# ------------------------------------------------------------------------------
+json_field() {
+    local json="$1"
+    local expr="$2"
+    python3 -c "import json,sys; d=json.loads(sys.stdin.read()); print($expr)" <<<"$json"
+}
+
+display_verification_details() {
+    local json="$1"
+    JSON_DATA="$json" python3 - <<'PYEOF'
+import json, os
+d = json.loads(os.environ["JSON_DATA"])
+status = d.get("status", "UNKNOWN")
+GREEN = "\033[1;32m"
+YELLOW = "\033[1;33m"
+RED = "\033[1;31m"
+CYAN = "\033[36m"
+DIM = "\033[90m"
+RESET = "\033[0m"
+
+col = GREEN if status == "VERIFIED_TRUSTED" else (YELLOW if status == "UNTRUSTED_CA" else RED)
+icon = "✔" if status == "VERIFIED_TRUSTED" else ("" if status == "UNTRUSTED_CA" else "✖")
+
+print(f"{col}{icon} Status  :{RESET} {col}{status}{RESET}")
+print(f"{CYAN}ℹ Details :{RESET} {d.get('message')}")
+for idx, s in enumerate(d.get("signatures", []), 1):
+    t_str = f"{GREEN}True{RESET}" if s.get("trusted") else f"{RED}False{RESET}"
+    i_str = f"{GREEN}True{RESET}" if s.get("intact") else f"{RED}False{RESET}"
+    v_str = f"{GREEN}True{RESET}" if s.get("valid") else f"{RED}False{RESET}"
+    print(f"{DIM}• Signature #{idx} ({s.get('field')}){RESET}")
+    print(f"  Signer  : {s.get('signer')}")
+    print(f"  Issuer  : {s.get('issuer')}")
+    print(f"  Time    : {s.get('time') or 'N/A'}")
+    print(f"  Checks  : Intact={i_str} | Valid={v_str} | Trusted={t_str}")
+PYEOF
+}
+
+run_pdf_with_password_retry() {
+    local mode="$1"
+    local pdf_path="$2"
+    local out_path="${3:-}"
+    local corner="${4:-bottom-right}"
+    local pass=""
+
+    while true; do
+        local res
+        res=$(run_python_engine "$mode" "$pdf_path" "$out_path" "$pass" "$corner") || true
+        local status
+        status=$(json_field "$res" "d.get('status', 'ERROR')" 2>/dev/null || echo "ERROR")
+
+        if [[ "$status" == "PASSWORD_REQUIRED" || "$status" == "WRONG_PASSWORD" ]]; then
+            [[ "$status" == "WRONG_PASSWORD" ]] && notify_box "${THEME[error]}" "Incorrect password! Try again." >&2
+            pass=$(gum input --password --placeholder "Enter password for $(basename "$pdf_path") (ESC to cancel)" || true)
+            if [[ -z "$pass" ]]; then
+                echo '{"status":"CANCELLED","message":"Password entry cancelled."}'
+                return 1
+            fi
+        else
+            echo "$res"
+            return 0
+        fi
+    done
+}
+
+ensure_cupsd_running() {
+    command -v cupsd >/dev/null 2>&1 || return 1
+    if ! lpstat -r >/dev/null 2>&1; then
+        cupsd 2>/dev/null || true
+        sleep 1
+    fi
+    lpstat -r >/dev/null 2>&1
+}
+
+setup_wifi_printer() {
+    draw_header
+    if ! command -v lpadmin >/dev/null 2>&1 || ! command -v cupsd >/dev/null 2>&1; then
+        notify_box "${THEME[warning]}" "'cups' is not installed." "Run 'Install / Check Required Packages' or: pkg install cups"
+        pause_prompt
+        return 1
+    fi
+
+    if ! ensure_cupsd_running; then
+        notify_box "${THEME[error]}" "Could not start CUPS daemon (cupsd)."
+        pause_prompt
+        return 1
+    fi
+
+    echo "Current CUPS Printers:"
+    lpstat -p -d 2>/dev/null || echo "  (none configured yet)"
+    echo ""
+
+    local ip_or_uri=""
+    if command -v ippfind >/dev/null 2>&1; then
+        echo "Scanning Wi-Fi for IPP printers (3s)..."
+        local found
+        found=$(timeout 4 ippfind -T 3 2>/dev/null || true)
+        if [[ -n "$found" ]]; then
+            echo "Discovered:"
+            printf '%s\n' "$found"
+            echo ""
+        fi
+    fi
+
+    ip_or_uri=$(gum input \
+        --header "Enter Wi-Fi Printer IP (e.g. 192.168.1.50 from Epson L6270 LCD) or full ipp:// URI:" \
+        --placeholder "192.168.1.50" || true)
+
+    if is_cancelled "$ip_or_uri"; then
+        return 1
+    fi
+
+    local printer_uri="$ip_or_uri"
+    if [[ "$ip_or_uri" != ipp://* && "$ip_or_uri" != ipps://* && "$ip_or_uri" != socket://* ]]; then
+        printer_uri="ipp://${ip_or_uri}/ipp/print"
+    fi
+
+    local pname
+    pname=$(gum input --header "Printer Queue Name:" --value "Epson_L6270" || true)
+    [[ -z "$pname" ]] && pname="Epson_L6270"
+    pname="${pname// /_}"
+
+    echo "Adding printer '$pname' -> $printer_uri ..."
+    if lpadmin -p "$pname" -E -v "$printer_uri" -m everywhere 2>/dev/null; then
+        lpoptions -d "$pname" 2>/dev/null || true
+        notify_box "${THEME[success]}" "Wi-Fi Printer Added & Set as Default!" "Name: $pname"$'\n'"URI : $printer_uri"
+        lpstat -p -d 2>/dev/null || true
+        pause_prompt
+        return 0
+    else
+        notify_box "${THEME[error]}" "Failed to add printer via IPP Everywhere." "Check that phone & Epson L6270 are on the same Wi-Fi, IP is correct, and IPP is enabled in printer web settings."
+        pause_prompt
+        return 1
+    fi
+}
+
+offer_print_or_open() {
+    local out_pdf="$1"
+    local selection action
+    selection=$(gum choose \
+        --header "Print / Open Verified PDF:" \
+        --cursor="${ICONS[cursor]}" \
+        --cursor.foreground="${THEME[accent]}" \
+        --selected.foreground="${THEME[primary]}" \
+        "${ICONS[print]}Open in Android Print / Viewer (termux-open)" \
+        "${ICONS[print]}Print via CUPS (lp)" \
+        "${ICONS[back]}Back" || true)
+
+    is_cancelled "$selection" && return
+    action=$(clean_selection "$selection")
+    case "$action" in
+        "Open in Android Print / Viewer (termux-open)")
+            if command -v termux-open >/dev/null 2>&1; then
+                termux-open "$out_pdf"
+            elif command -v xdg-open >/dev/null 2>&1; then
+                xdg-open "$out_pdf"
+            else
+                notify_box "${THEME[warning]}" "termux-open not found. File saved at: $out_pdf"
+            fi
+            ;;
+        "Print via CUPS (lp)")
+            if ! command -v lp >/dev/null 2>&1; then
+                notify_box "${THEME[warning]}" "'cups' is not installed. Run 'Install / Check Required Packages' -> cups, or use termux-open."
+                return
+            fi
+            ensure_cupsd_running || true
+            if ! lpstat -p >/dev/null 2>&1; then
+                if gum confirm "No CUPS printer configured yet. Setup Wi-Fi Printer (Epson L6270) now?"; then
+                    setup_wifi_printer || return
+                else
+                    return
+                fi
+            fi
+
+            local pmode_sel pmode
+            pmode_sel=$(gum choose \
+                --header "CUPS Print Options ($(lpstat -d 2>/dev/null | sed 's/system default destination: //')):" \
+                --cursor="${ICONS[cursor]}" \
+                --cursor.foreground="${THEME[accent]}" \
+                --selected.foreground="${THEME[primary]}" \
+                "${ICONS[print]}A4 Single-Sided (Default)" \
+                "${ICONS[print]}A4 Duplex / Both Sides" \
+                "${ICONS[back]}Cancel" || true)
+            is_cancelled "$pmode_sel" && return
+            pmode=$(clean_selection "$pmode_sel")
+
+            case "$pmode" in
+                "A4 Single-Sided (Default)")
+                    lp -o media=A4 -o sides=one-sided "$out_pdf"
+                    notify_box "${THEME[success]}" "Sent A4 single-sided job to Wi-Fi printer!"
+                    ;;
+                "A4 Duplex / Both Sides")
+                    lp -o media=A4 -o sides=two-sided-long-edge "$out_pdf"
+                    notify_box "${THEME[success]}" "Sent A4 duplex job to Wi-Fi printer!"
+                    ;;
+            esac
+            ;;
+    esac
+}
+
+pick_pdf_file() {
+    if ! command -v fzf >/dev/null 2>&1; then
+        gum file "$PWD" --file --height=15 || true
+        return
+    fi
+
+    local candidate_dirs=(
+        "$PWD"
+        "$HOME/downloads"
+        "$HOME/"
+        "$HOME/Downloads"
+        "$HOME/storage/downloads"
+        "$HOME/storage/shared/Download"
+    )
+    local search_dirs=()
+    local -A seen_dirs=()
+    for d in "${candidate_dirs[@]}"; do
+        if [[ -d "$d" ]]; then
+            local real_d
+            real_d=$(cd "$d" 2>/dev/null && pwd -P || echo "$d")
+            if [[ -z "${seen_dirs[$real_d]:-}" ]]; then
+                seen_dirs[$real_d]=1
+                search_dirs+=("$real_d")
+            fi
+        fi
+    done
+
+    local file_list=""
+    if command -v fd >/dev/null 2>&1; then
+        file_list=$(fd -t f -e pdf --no-ignore --max-depth 4 --exclude .git --exclude .cache . "${search_dirs[@]}" 2>/dev/null | awk '!seen[$0]++' || true)
+    else
+        file_list=$(find "${search_dirs[@]}" -maxdepth 4 -type f -iname "*.pdf" 2>/dev/null | awk '!seen[$0]++' || true)
+    fi
+
+    if [[ -z "$file_list" ]]; then
+        notify_box "${THEME[warning]}" "No PDF files found in ${search_dirs[*]}" >&2
+        gum input --header "Enter full path to PDF file (ESC to cancel):" --placeholder "$HOME/downloads/file.pdf" || true
+        return
+    fi
+
+    local formatted_list
+    formatted_list=$(HOME_PREFIX="$HOME" FILE_LIST="$file_list" python3 - <<'PYEOF'
+import os
+home = os.environ.get("HOME_PREFIX", "").rstrip("/")
+for raw in os.environ.get("FILE_LIST", "").splitlines():
+    path = raw.strip("\r\n")
+    if not path:
+        continue
+    disp = path
+    if home and (path == home or path.startswith(home + "/")):
+        disp = "~" + path[len(home):]
+    parts = disp.split("/")
+    if len(parts) > 2:
+        trimmed = []
+        for idx, part in enumerate(parts):
+            if idx == 0 or idx == len(parts) - 1 or not part:
+                trimmed.append(part)
+            elif part.startswith(".") and len(part) > 1:
+                trimmed.append(part[:2])
+            else:
+                trimmed.append(part[0])
+        disp = "/".join(trimmed)
+    print(f"{disp}\t{path}")
+PYEOF
+    )
+
+    local selected
+    selected=$(printf '%s\n' "$formatted_list" | fzf \
+        --delimiter=$'\t' \
+        --with-nth=1 \
+        --prompt="Select PDF ❯ " \
+        --height=75% \
+        --reverse \
+        --border=rounded \
+        --no-info \
+        --pointer=" " \
+        --color="fg:#f8f8f2,bg:#282a36,hl:#8be9fd,fg+:#f8f8f2,bg+:#44475a,hl+:#50fa7b,prompt:#ff79c6,pointer:#bd93f9,marker:#50fa7b" \
+        --preview='pdfinfo {2} 2>/dev/null | grep -E "^(Title|Pages|Encrypted|File size):" || ls -lh {2}' \
+        --preview-window="down:5:wrap" || true)
+
+    if [[ -n "$selected" ]]; then
+        echo "${selected#*$'\t'}"
+    fi
+}
+
+verify_and_stamp_single() {
+    draw_header
+    local pdf_path
+    pdf_path=$(pick_pdf_file)
+    if is_cancelled "$pdf_path"; then
+        return
+    fi
+    if [[ ! -f "$pdf_path" || "${pdf_path##*.}" != "pdf" && "${pdf_path##*.}" != "PDF" ]]; then
+        notify_box "${THEME[warning]}" "Please select a valid .pdf file."
+        pause_prompt
+        return
+    fi
+
+    local base_name
+    base_name="$(basename "$pdf_path" .pdf)"
+    base_name="${base_name%.PDF}"
+    local out_pdf="$OUT_DIR_DEFAULT/${base_name}_verified_print.pdf"
+
+    local res
+    if ! res=$(run_pdf_with_password_retry "stamp" "$pdf_path" "$out_pdf" "bottom-right"); then
+        pause_prompt
+        return
+    fi
+
+    local status details
+    status=$(json_field "$res" "d.get('status', 'ERROR')")
+    details=$(display_verification_details "$res")
+
+    if [[ "$status" == "VERIFIED_TRUSTED" ]]; then
+        notify_box "${THEME[success]}" "VERIFIED & GREEN-TICK PRINT PDF READY" "$details"$'\n'"Saved: $out_pdf"
+        offer_print_or_open "$out_pdf"
+    elif [[ "$status" == "UNTRUSTED_CA" ]]; then
+        notify_box "${THEME[warning]}" "UNTRUSTED ROOT CA (Green Tick Blocked)" "$details"$'\n\n'"Import the Govt/CCA Root CA certificate into '$CERT_DIR' via 'Manage Trusted Root CAs'."
+    else
+        notify_box "${THEME[error]}" "VERIFICATION FAILED ($status)" "$details"
+    fi
+    pause_prompt
+}
+
+quick_verify_only() {
+    draw_header
+    local pdf_path
+    pdf_path=$(pick_pdf_file)
+    if is_cancelled "$pdf_path"; then
+        return
+    fi
+
+    local res
+    if ! res=$(run_pdf_with_password_retry "verify" "$pdf_path"); then
+        pause_prompt
+        return
+    fi
+
+    local status details
+    status=$(json_field "$res" "d.get('status', 'ERROR')")
+    details=$(display_verification_details "$res")
+
+    if [[ "$status" == "VERIFIED_TRUSTED" ]]; then
+        notify_box "${THEME[success]}" "SIGNATURE VALID & TRUSTED" "$details"
+    elif [[ "$status" == "UNTRUSTED_CA" ]]; then
+        notify_box "${THEME[warning]}" "UNTRUSTED ROOT CA" "$details"
+    else
+        notify_box "${THEME[error]}" "NOT VERIFIED ($status)" "$details"
+    fi
+    pause_prompt
+}
+
+batch_verify_folder() {
+    draw_header
+    local target_dir
+    target_dir=$(gum input --value "$PWD" --header "Enter folder path containing Govt PDFs:" || true)
+    if is_cancelled "$target_dir" || [[ ! -d "$target_dir" ]]; then
+        notify_box "${THEME[warning]}" "Invalid folder path."
+        pause_prompt
+        return
+    fi
+
+    shopt -s nullglob nocaseglob
+    local files=("$target_dir"/*.pdf)
+    shopt -u nullglob nocaseglob
+
+    if [[ ${#files[@]} -eq 0 ]]; then
+        notify_box "${THEME[warning]}" "No PDF files found in $target_dir"
+        pause_prompt
+        return
+    fi
+
+    local ok=0 fail=0
+    mkdir -p "$OUT_DIR_DEFAULT"
+    echo "Processing ${#files[@]} PDF file(s)..."
+    echo ""
+
+    for f in "${files[@]}"; do
+        local bn
+        bn="$(basename "$f")"
+        local out_pdf="$OUT_DIR_DEFAULT/${bn%.*}_verified_print.pdf"
+        local res status
+        res=$(run_pdf_with_password_retry "stamp" "$f" "$out_pdf" "bottom-right" || true)
+        status=$(json_field "$res" "d.get('status', 'ERROR')" 2>/dev/null || echo "ERROR")
+
+        if [[ "$status" == "VERIFIED_TRUSTED" ]]; then
+            echo -e "\e[32m[✔ VERIFIED]\e[0m $bn -> $(basename "$out_pdf")"
+            ((ok++)) || true
+        else
+            echo -e "\e[31m[✖ SKIPPED ($status)]\e[0m $bn"
+            ((fail++)) || true
+        fi
+    done
+
+    notify_box "${THEME[info]}" "Batch Complete: $ok Verified | $fail Skipped" "Output folder: $OUT_DIR_DEFAULT"
+    pause_prompt
+}
+
+init_nss_db() {
+    command -v certutil >/dev/null 2>&1 || return 0
+    if [[ ! -f "$NSS_DIR/cert9.db" ]]; then
+        certutil -N --empty-password -d "sql:$NSS_DIR" >/dev/null 2>&1 || true
+    fi
+}
+
+ensure_nss_builtin_roots() {
+    command -v modutil >/dev/null 2>&1 || return 0
+    init_nss_db
+    local lib_ckbi="${PREFIX:-/usr}/lib/libnssckbi.so"
+    [[ -f "$lib_ckbi" ]] || return 0
+    if ! modutil -list -dbdir "sql:$NSS_DIR" 2>/dev/null | grep -q "libnssckbi.so"; then
+        modutil -force -add "Builtin Roots" -libfile "$lib_ckbi" -dbdir "sql:$NSS_DIR" >/dev/null 2>&1 || true
+    fi
+}
+
+sync_cert_to_nssdb() {
+    local pem_file="$1"
+    command -v certutil >/dev/null 2>&1 || return 0
+    init_nss_db
+    local nick
+    nick="$(basename "${pem_file%.*}")"
+    certutil -D -d "sql:$NSS_DIR" -n "$nick" >/dev/null 2>&1 || true
+    certutil -A -d "sql:$NSS_DIR" -n "$nick" -t "TC,C,P" -i "$pem_file" >/dev/null 2>&1 || true
+}
+
+download_cca_root_2022() {
+    local dest_pem="$CERT_DIR/CCAIndia2022.pem"
+    local tmp_cer="$CERT_DIR/CCAIndia2022.cer"
+    command -v curl >/dev/null 2>&1 || return 1
+    if curl -fsSL --max-time 8 "https://www.cca.gov.in/cca/sites/default/files/files/CCAIndia2022.cer" -o "$tmp_cer" 2>/dev/null || \
+       curl -fsSL --max-time 8 "http://www.cca.gov.in/cca/sites/default/files/files/CCAIndia2022.cer" -o "$tmp_cer" 2>/dev/null; then
+        if openssl x509 -inform DER -in "$tmp_cer" -out "$dest_pem" 2>/dev/null || \
+           openssl x509 -in "$tmp_cer" -out "$dest_pem" 2>/dev/null; then
+            rm -f "$tmp_cer"
+            sync_cert_to_nssdb "$dest_pem"
+            return 0
+        fi
+    fi
+    rm -f "$tmp_cer" 2>/dev/null || true
+    return 1
+}
+
+auto_bootstrap_trust_store() {
+    init_nss_db
+    ensure_nss_builtin_roots
+    if [[ ! -f "$CERT_DIR/CCAIndia2022.pem" ]]; then
+        download_cca_root_2022 >/dev/null 2>&1 || true
+    elif command -v certutil >/dev/null 2>&1; then
+        if ! certutil -L -d "sql:$NSS_DIR" 2>/dev/null | grep -q "CCAIndia2022"; then
+            sync_cert_to_nssdb "$CERT_DIR/CCAIndia2022.pem"
+        fi
+    fi
+}
+
+manage_trusted_certs() {
+    while true; do
+        draw_header
+        local cert_count
+        cert_count=$(find "$CERT_DIR" -maxdepth 1 -type f \( -iname "*.pem" -o -iname "*.crt" -o -iname "*.cer" -o -iname "*.der" \) | wc -l)
+
+        local selection choice
+        selection=$(gum choose \
+            --header "Trusted Root CAs in $CERT_DIR ($cert_count files):" \
+            --cursor="${ICONS[cursor]}" \
+            --cursor.foreground="${THEME[accent]}" \
+            --selected.foreground="${THEME[primary]}" \
+            "${ICONS[cert]}Import Local .cer/.crt/.pem Certificate" \
+            "${ICONS[down]}Download Official CCA India Root CAs (cca.gov.in)" \
+            "${ICONS[sync]}Sync All Certs to NSS DB (certutil)" \
+            "${ICONS[list]}List Installed Certificates" \
+            "${ICONS[back]}Back" || true)
+
+        is_cancelled "$selection" && return
+        choice=$(clean_selection "$selection")
+        case "$choice" in
+            "Import Local .cer/.crt/.pem Certificate")
+                local cert_file
+                cert_file=$(gum file "$HOME" --file --height=15 || true)
+                if ! is_cancelled "$cert_file" && [[ -f "$cert_file" ]]; then
+                    local dest="$CERT_DIR/$(basename "${cert_file%.*}").pem"
+                    if openssl x509 -in "$cert_file" -out "$dest" 2>/dev/null; then
+                        sync_cert_to_nssdb "$dest"
+                        notify_box "${THEME[success]}" "Imported PEM certificate to $dest (synced with NSS DB)"
+                    elif openssl x509 -inform DER -in "$cert_file" -out "$dest" 2>/dev/null; then
+                        sync_cert_to_nssdb "$dest"
+                        notify_box "${THEME[success]}" "Converted DER -> PEM and imported to $dest (synced with NSS DB)"
+                    else
+                        cp "$cert_file" "$CERT_DIR/"
+                        notify_box "${THEME[warning]}" "Copied raw file (could not parse X.509 with openssl)."
+                    fi
+                    pause_prompt
+                fi
+                ;;
+            "Download Official CCA India Root CAs (cca.gov.in)")
+                if command -v curl >/dev/null 2>&1; then
+                    echo "Fetching active CCA India 2022 Root CA & syncing NSS Builtin Roots..."
+                    ensure_nss_builtin_roots
+                    if download_cca_root_2022; then
+                        echo -e "\e[32m[✔]\e[0m Saved & registered CCAIndia2022.pem"
+                        notify_box "${THEME[success]}" "CCA India 2022 + NSS Builtin Roots synced!"
+                    else
+                        notify_box "${THEME[warning]}" "Could not fetch CCAIndia2022.cer from cca.gov.in (check internet)."
+                    fi
+                else
+                    notify_box "${THEME[error]}" "'curl' is required to download certificates."
+                fi
+                pause_prompt
+                ;;
+            "Sync All Certs to NSS DB (certutil)")
+                init_nss_db
+                ensure_nss_builtin_roots
+                shopt -s nullglob
+                local cfiles=("$CERT_DIR"/*.pem "$CERT_DIR"/*.crt)
+                shopt -u nullglob
+                local synced=0
+                for cf in "${cfiles[@]}"; do
+                    sync_cert_to_nssdb "$cf"
+                    ((synced++)) || true
+                done
+                notify_box "${THEME[success]}" "Synced $synced certificate(s) + Builtin Roots into $NSS_DIR"
+                pause_prompt
+                ;;
+            "List Installed Certificates")
+                echo ""
+                shopt -s nullglob
+                local certs=("$CERT_DIR"/*)
+                shopt -u nullglob
+                if [[ ${#certs[@]} -eq 0 ]]; then
+                    echo "No custom certificates in $CERT_DIR"
+                else
+                    for c in "${certs[@]}"; do
+                        echo "• $(basename "$c")"
+                        openssl x509 -in "$c" -noout -subject -dates 2>/dev/null | sed 's/^/  /' || true
+                    done
+                fi
+                pause_prompt
+                ;;
+            "Back")
+                return
+                ;;
+        esac
+    done
+}
+
+# ------------------------------------------------------------------------------
+# 7. Main Entry Point
+# ------------------------------------------------------------------------------
+main() {
+    ensure_gum
+    auto_bootstrap_trust_store
+
+    # Allow direct CLI usage: ./pdf-verify-print.sh myfile.pdf
+    if [[ $# -ge 1 && -f "$1" ]]; then
+        local in_pdf="$1"
+        local bn
+        bn="$(basename "$in_pdf" .pdf)"
+        bn="${bn%.PDF}"
+        local out_pdf="$OUT_DIR_DEFAULT/${bn}_verified_print.pdf"
+        local res
+        res=$(run_pdf_with_password_retry "stamp" "$in_pdf" "$out_pdf" "bottom-right") || exit 1
+        display_verification_details "$res"
+        if [[ "$(json_field "$res" "d.get('status')")" == "VERIFIED_TRUSTED" ]]; then
+            echo "Saved: $out_pdf"
+        else
+            exit 1
+        fi
+        exit 0
+    fi
+
+    while true; do
+        draw_header
+        local selection choice
+        selection=$(gum choose \
+            --header="Select Action:" \
+            --cursor="${ICONS[cursor]}" \
+            --cursor.foreground="${THEME[accent]}" \
+            --item.foreground="${THEME[text]}" \
+            --selected.foreground="${THEME[primary]}" \
+            "${ICONS[pdf]}Verify & Create Green-Tick Print PDF" \
+            "${ICONS[folder]}Batch Verify Folder (Multiple PDFs)" \
+            "${ICONS[shield]}Quick Verify Only (Check Status)" \
+            "${ICONS[cert]}Manage Trusted Root CAs (CCA / Govt)" \
+            "${ICONS[print]}Wi-Fi Printer Setup (CUPS / Epson)" \
+            "${ICONS[pkg]}Install / Check Required Packages" \
+            "${ICONS[exit]}Exit" || true)
+
+        is_cancelled "$selection" && exit 0
+        choice=$(clean_selection "$selection")
+
+        case "$choice" in
+            "Verify & Create Green-Tick Print PDF") verify_and_stamp_single ;;
+            "Batch Verify Folder (Multiple PDFs)")  batch_verify_folder ;;
+            "Quick Verify Only (Check Status)")     quick_verify_only ;;
+            "Manage Trusted Root CAs (CCA / Govt)") manage_trusted_certs ;;
+            "Wi-Fi Printer Setup (CUPS / Epson)")   setup_wifi_printer ;;
+            "Install / Check Required Packages")    install_dependencies ;;
+            "Exit") exit 0 ;;
+        esac
+    done
+}
+
+main "$@"
