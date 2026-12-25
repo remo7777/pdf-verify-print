@@ -40,3 +40,12 @@ chmod +x pdf-verify-print.sh
 
 - **Paper prints only:** `*_verified_print.pdf` is flattened and decrypted for printing, so it does **not** retain the cryptographic signature. Always keep and submit the **original signed PDF** for electronic/online verification.
 - **Revocation check:** Uses `pdfsig -no-ocsp -aia` for fast local verification (online OCSP revocation check is disabled).
+
+## Author
+
+- **@remo7777** — [github.com/remo7777](https://github.com/remo7777)
+
+## License
+
+[MIT](LICENSE)
+

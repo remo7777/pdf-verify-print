@@ -2,6 +2,9 @@
 # ==============================================================================
 # pdf-verify-print.sh - PDF Signature Verifier & Green-Tick Print PDF Generator
 # Built with Gum UI for Termux (verifies digital signature before stamping)
+# Author  : @remo7777 (https://github.com/remo7777)
+# Repo    : https://github.com/remo7777/pdf-verify-print
+# License : MIT
 # ==============================================================================
 
 set -Eeuo pipefail
@@ -92,6 +95,7 @@ draw_header() {
     fi
 
     echo -e "\e[38;2;139;233;253m${ICONS[shield]}PDF Signature Verifier & Green-Tick Print Tool\e[0m"
+    echo -e "\e[38;2;98;114;164m  by @remo7777  •  github.com/remo7777/pdf-verify-print\e[0m"
     echo -e "\e[38;2;98;114;164m${sep}\e[0m"
 }
 
