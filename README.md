@@ -68,6 +68,11 @@ PDFs only contain the signer's public certificate and signature — Root CA trus
 
 Use **List Installed Certificates** anytime to view custom certificates in `~/.config/pdf-verify/certs/`.
 
+## Troubleshooting
+
+- **`UNTRUSTED_CA` in Offline mode:** If a PDF doesn't embed its intermediate CA (e.g. Capricorn, PantaSign), run once with `--online`. Just like Adobe Reader, the script auto-fetches the intermediate via AIA into `~/.config/pdf-verify/intermediates/` (without giving it Root trust) so future offline checks work too.
+- **`cert expired ... (valid at signing time)`:** If the signer's certificate was valid when the PDF was signed and expired later, the signature is still checked against signing time (standard PKI / Adobe Reader behavior) with a clear note shown in the details.
+
 ## Note
 
 - **Paper prints only:** `*_verified_print.pdf` is flattened and decrypted for printing, so it does **not** retain the cryptographic signature. Always keep and submit the **original signed PDF** for electronic/online verification.
