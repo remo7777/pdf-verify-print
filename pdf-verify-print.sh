@@ -44,11 +44,13 @@ declare -A ICONS=(
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/pdf-verify"
 CERT_DIR="$CONFIG_DIR/certs"
+INTER_DIR="$CONFIG_DIR/intermediates"
 NSS_DIR="$CONFIG_DIR/nssdb"
 OCSP_MODE_FILE="$CONFIG_DIR/ocsp_mode"
+SYS_CA_BUNDLE="${PREFIX:-/usr}/etc/tls/cert.pem"
 OUT_DIR_DEFAULT="$PWD/verified_prints"
 OCSP_TIMEOUT="${PDF_OCSP_TIMEOUT:-20}"
-mkdir -p "$CERT_DIR" "$NSS_DIR"
+mkdir -p "$CERT_DIR" "$INTER_DIR" "$NSS_DIR"
 
 OCSP_MODE="online"
 if [[ -f "$OCSP_MODE_FILE" ]]; then
@@ -201,10 +203,15 @@ run_python_engine() {
     PDF_OUT="$out_path" \
     PDF_PASS="$password" \
     PDF_NSS_DIR="$NSS_DIR" \
+    PDF_CERT_DIR="$CERT_DIR" \
+    PDF_INTER_DIR="$INTER_DIR" \
+    PDF_SYS_CA="$SYS_CA_BUNDLE" \
     PDF_CORNER="$corner" \
     PDF_OCSP_MODE="$ocsp_mode" \
     PDF_OCSP_TIMEOUT="$OCSP_TIMEOUT" \
     python3 - <<'PYEOF'
+import datetime
+import hashlib
 import json
 import os
 import re
@@ -219,6 +226,9 @@ PDF_IN = os.environ["PDF_IN"]
 PDF_OUT = os.environ.get("PDF_OUT", "")
 PDF_PASS = os.environ.get("PDF_PASS", "")
 NSS_DIR = Path(os.environ["PDF_NSS_DIR"])
+CERT_DIR = Path(os.environ.get("PDF_CERT_DIR", ""))
+INTER_DIR = Path(os.environ.get("PDF_INTER_DIR", ""))
+SYS_CA = Path(os.environ.get("PDF_SYS_CA", ""))
 CORNER = os.environ.get("PDF_CORNER", "bottom-right")
 OCSP_MODE = os.environ.get("PDF_OCSP_MODE", "online").strip().lower()
 if OCSP_MODE not in ("online", "offline"):
@@ -738,6 +748,625 @@ def verify_with_pdfsig(path, password, ocsp_mode):
     return parse_pdfsig_output(output, ocsp_mode)
 
 
+# --- Strict emBridge / Missing-NULL DigestInfo Cryptographic Fallback ---
+DIGEST_OIDS = {
+    "2.16.840.1.101.3.4.2.1": (
+        "sha256",
+        hashlib.sha256,
+        (
+            bytes.fromhex("3031300d060960864801650304020105000420"),  # RFC 8017 standard
+            bytes.fromhex("302f300b06096086480165030402010420"),      # Missing NULL (emBridge)
+        ),
+    ),
+    "2.16.840.1.101.3.4.2.2": (
+        "sha384",
+        hashlib.sha384,
+        (
+            bytes.fromhex("3041300d060960864801650304020205000430"),
+            bytes.fromhex("303f300b06096086480165030402020430"),
+        ),
+    ),
+    "2.16.840.1.101.3.4.2.3": (
+        "sha512",
+        hashlib.sha512,
+        (
+            bytes.fromhex("3051300d060960864801650304020305000440"),
+            bytes.fromhex("304f300b06096086480165030402030440"),
+        ),
+    ),
+}
+
+
+def der_read_tlv(buf, pos=0):
+    if pos >= len(buf):
+        raise ValueError("Truncated DER")
+    tag = buf[pos]
+    pos += 1
+    if pos >= len(buf):
+        raise ValueError("Truncated DER length")
+    first = buf[pos]
+    pos += 1
+    if first < 0x80:
+        length = first
+    elif first == 0x80:
+        # Indefinite length BER (rare in CMS): scan to matching EOC
+        raise ValueError("Indefinite length BER not supported here")
+    else:
+        nbytes = first & 0x7F
+        if pos + nbytes > len(buf):
+            raise ValueError("Truncated DER long length")
+        length = int.from_bytes(buf[pos:pos + nbytes], "big")
+        pos += nbytes
+    end = pos + length
+    if end > len(buf):
+        raise ValueError("DER value out of bounds")
+    return tag, pos, end, buf[pos:end]
+
+
+def der_children(buf, start, end):
+    out = []
+    pos = start
+    while pos < end:
+        tag, vstart, vend, val = der_read_tlv(buf, pos)
+        out.append((tag, pos, vend, val))
+        pos = vend
+    return out
+
+
+def der_decode_oid(raw):
+    if not raw:
+        return ""
+    first = raw[0]
+    parts = [first // 40, first % 40]
+    val = 0
+    for b in raw[1:]:
+        val = (val << 7) | (b & 0x7F)
+        if not (b & 0x80):
+            parts.append(val)
+            val = 0
+    return ".".join(str(p) for p in parts)
+
+
+def der_parse_time(tag, raw):
+    s = raw.decode("ascii", errors="strict")
+    if tag == 0x17:  # UTCTime YYMMDDHHMMSSZ
+        yy = int(s[:2])
+        year = 2000 + yy if yy < 50 else 1900 + yy
+        return datetime.datetime(
+            year, int(s[2:4]), int(s[4:6]), int(s[6:8]), int(s[8:10]), int(s[10:12]),
+            tzinfo=datetime.timezone.utc,
+        )
+    if tag == 0x18:  # GeneralizedTime YYYYMMDDHHMMSSZ
+        return datetime.datetime(
+            int(s[:4]), int(s[4:6]), int(s[6:8]), int(s[8:10]), int(s[10:12]), int(s[12:14]),
+            tzinfo=datetime.timezone.utc,
+        )
+    return None
+
+
+def parse_cms_signer(sig_der):
+    """Parse DER CMS ContentInfo -> SignedData -> first SignerInfo."""
+    tag, s, e, _ = der_read_tlv(sig_der, 0)
+    if tag != 0x30:
+        raise ValueError("CMS ContentInfo must be SEQUENCE")
+    top = der_children(sig_der, s, e)
+    if len(top) < 2 or top[0][0] != 0x06 or der_decode_oid(top[0][3]) != "1.2.840.113549.1.7.2":
+        raise ValueError("Not CMS SignedData")
+    if top[1][0] != 0xA0:
+        raise ValueError("Missing SignedData [0] wrapper")
+    sd_tag, sd_s, sd_e, _ = der_read_tlv(sig_der, top[1][1] + (top[1][2] - top[1][1] - len(top[1][3])))
+    if sd_tag != 0x30:
+        raise ValueError("SignedData must be SEQUENCE")
+    sd_items = der_children(sig_der, sd_s, sd_e)
+    # version, digestAlgorithms, encapContentInfo, [0 certs], [1 crls], signerInfos
+    if len(sd_items) < 4:
+        raise ValueError("Incomplete SignedData")
+    encap = sd_items[2]
+    _, ec_s, ec_e, _ = der_read_tlv(sig_der, encap[1])
+    ec_items = der_children(sig_der, ec_s, ec_e)
+    if not ec_items or der_decode_oid(ec_items[0][3]) != "1.2.840.113549.1.7.1":
+        raise ValueError("Unsupported encapsulated contentType")
+    if any(it[0] == 0xA0 for it in ec_items[1:]):
+        raise ValueError("Expected detached signature (no encapsulated content)")
+
+    si_set = sd_items[-1]
+    if si_set[0] != 0x31:
+        raise ValueError("Missing SignerInfos SET")
+    sis = der_children(sig_der, si_set[1] + (si_set[2] - si_set[1] - len(si_set[3])), si_set[2])
+    if len(sis) != 1:
+        raise ValueError("Unsupported multiple SignerInfos in single signature blob")
+
+    _, si_s, si_e, _ = der_read_tlv(sig_der, sis[0][1])
+    fields = der_children(sig_der, si_s, si_e)
+    # version, sid, digestAlgorithm, [0] signedAttrs, signatureAlgorithm, signature
+    idx = 0
+    if fields[idx][0] != 0x02:
+        raise ValueError("Invalid SignerInfo version")
+    idx += 1
+    sid = fields[idx]  # IssuerAndSerialNumber SEQUENCE or [0] SKI
+    idx += 1
+    digest_alg = fields[idx]
+    _, da_s, da_e, _ = der_read_tlv(sig_der, digest_alg[1])
+    digest_oid = der_decode_oid(der_children(sig_der, da_s, da_e)[0][3])
+    idx += 1
+
+    if idx >= len(fields) or fields[idx][0] != 0xA0:
+        raise ValueError("Missing signedAttrs")
+    sa_item = fields[idx]
+    raw_sa = sig_der[sa_item[1]:sa_item[2]]
+    set_sa = b"\x31" + raw_sa[1:]
+    idx += 1
+
+    sig_alg = fields[idx]
+    _, sla_s, sla_e, _ = der_read_tlv(sig_der, sig_alg[1])
+    sig_alg_oid = der_decode_oid(der_children(sig_der, sla_s, sla_e)[0][3])
+    idx += 1
+
+    if idx >= len(fields) or fields[idx][0] != 0x04:
+        raise ValueError("Missing signature OCTET STRING")
+    sig_bytes = fields[idx][3]
+
+    # Parse signedAttrs for messageDigest, contentType, signingTime
+    msg_digest = None
+    signing_dt = None
+    content_type_ok = False
+    sa_hdr_len = (sa_item[2] - sa_item[1]) - len(sa_item[3])
+    for attr in der_children(sig_der, sa_item[1] + sa_hdr_len, sa_item[2]):
+        _, a_s, a_e, _ = der_read_tlv(sig_der, attr[1])
+        a_items = der_children(sig_der, a_s, a_e)
+        if len(a_items) != 2 or a_items[0][0] != 0x06 or a_items[1][0] != 0x31:
+            continue
+        oid = der_decode_oid(a_items[0][3])
+        vs = a_items[1]
+        vs_hdr_len = (vs[2] - vs[1]) - len(vs[3])
+        vals = der_children(sig_der, vs[1] + vs_hdr_len, vs[2])
+        if not vals:
+            continue
+        if oid == "1.2.840.113549.1.9.4" and vals[0][0] == 0x04:
+            msg_digest = vals[0][3]
+        elif oid == "1.2.840.113549.1.9.3" and vals[0][0] == 0x06:
+            content_type_ok = der_decode_oid(vals[0][3]) == "1.2.840.113549.1.7.1"
+        elif oid == "1.2.840.113549.1.9.5" and vals[0][0] in (0x17, 0x18):
+            signing_dt = der_parse_time(vals[0][0], vals[0][3])
+
+    serial_hex = None
+    if sid[0] == 0x30:
+        _, sid_s, sid_e, _ = der_read_tlv(sig_der, sid[1])
+        sid_items = der_children(sig_der, sid_s, sid_e)
+        if len(sid_items) == 2 and sid_items[1][0] == 0x02:
+            serial_hex = sid_items[1][3].hex().lstrip("0").upper() or "0"
+
+    return {
+        "digest_oid": digest_oid,
+        "sig_alg_oid": sig_alg_oid,
+        "set_signed_attrs": set_sa,
+        "msg_digest": msg_digest,
+        "content_type_ok": content_type_ok,
+        "signing_dt": signing_dt,
+        "sig_bytes": sig_bytes,
+        "serial_hex": serial_hex,
+    }
+
+
+def parse_openssl_cert_info(pem_text):
+    proc = subprocess.run(
+        [
+            "openssl", "x509", "-noout", "-serial", "-subject", "-issuer",
+            "-startdate", "-enddate", "-ext", "authorityInfoAccess",
+        ],
+        input=pem_text,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    out = proc.stdout or ""
+    info = {"pem": pem_text, "serial": "", "subject": "", "issuer": "", "cn": "Unknown",
+            "not_before": None, "not_after": None, "ca_issuers": [], "ocsp_urls": []}
+    for ln in out.splitlines():
+        ls = ln.strip()
+        if ls.startswith("serial="):
+            info["serial"] = ls.split("=", 1)[1].strip().lstrip("0").upper() or "0"
+        elif ls.startswith("subject="):
+            info["subject"] = ls.split("=", 1)[1].strip()
+            m_cn = re.search(r'CN\s*=\s*([^,]+)', info["subject"])
+            if m_cn:
+                info["cn"] = m_cn.group(1).strip()
+        elif ls.startswith("issuer="):
+            info["issuer"] = ls.split("=", 1)[1].strip()
+        elif ls.startswith("notBefore="):
+            raw = ls.split("=", 1)[1].strip()
+            try:
+                info["not_before"] = datetime.datetime.strptime(raw, "%b %d %H:%M:%S %Y %Z").replace(
+                    tzinfo=datetime.timezone.utc
+                )
+            except ValueError:
+                pass
+        elif ls.startswith("notAfter="):
+            raw = ls.split("=", 1)[1].strip()
+            try:
+                info["not_after"] = datetime.datetime.strptime(raw, "%b %d %H:%M:%S %Y %Z").replace(
+                    tzinfo=datetime.timezone.utc
+                )
+            except ValueError:
+                pass
+        elif "CA Issuers - URI:" in ls:
+            info["ca_issuers"].append(ls.split("CA Issuers - URI:", 1)[1].strip())
+        elif "OCSP - URI:" in ls:
+            info["ocsp_urls"].append(ls.split("OCSP - URI:", 1)[1].strip())
+    return info
+
+
+def convert_to_pem(raw_bytes):
+    if b"BEGIN CERTIFICATE" in raw_bytes:
+        p = subprocess.run(["openssl", "x509", "-inform", "PEM"], input=raw_bytes, capture_output=True)
+        if p.returncode == 0:
+            return p.stdout.decode("ascii", errors="ignore")
+    p = subprocess.run(["openssl", "x509", "-inform", "DER"], input=raw_bytes, capture_output=True)
+    if p.returncode == 0:
+        return p.stdout.decode("ascii", errors="ignore")
+    return None
+
+
+def fetch_aia_cert(url):
+    if not (url.startswith("http://") or url.startswith("https://")):
+        return None
+    curl_bin = shutil.which("curl")
+    if not curl_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [curl_bin, "-fsSL", "--max-time", str(min(10, OCSP_TIMEOUT)), "--max-filesize", "65536", url],
+            capture_output=True,
+            timeout=min(12, OCSP_TIMEOUT + 2),
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0 or not proc.stdout or len(proc.stdout) > 65536:
+        return None
+    return convert_to_pem(proc.stdout)
+
+
+def load_pem_certs_from_file(path):
+    try:
+        txt = Path(path).read_text(errors="ignore")
+    except OSError:
+        return []
+    return re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", txt, re.S)
+
+
+def extract_byteranges(pdf_bytes):
+    ranges = []
+    for m in re.finditer(rb"/ByteRange\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*\]", pdf_bytes):
+        ranges.append(tuple(int(x) for x in m.groups()))
+    return ranges
+
+
+def verify_rsa_pkcs1_digestinfo(leaf_pem, sig_bytes, attr_hash, allowed_prefixes):
+    p1 = subprocess.run(["openssl", "x509", "-pubkey", "-noout"], input=leaf_pem, capture_output=True, text=True)
+    if p1.returncode != 0:
+        return False, None
+    p2 = subprocess.run(["openssl", "pkey", "-pubin", "-text", "-noout"], input=p1.stdout, capture_output=True, text=True)
+    if p2.returncode != 0:
+        return False, None
+    mod_m = re.search(r"Modulus:\s*\n((?:\s+[0-9a-f:]+\n)+)", p2.stdout)
+    exp_m = re.search(r"Exponent:\s*(\d+)", p2.stdout)
+    if not mod_m or not exp_m:
+        return False, None
+    n = int(re.sub(r"[^0-9a-f]", "", mod_m.group(1)), 16)
+    e = int(exp_m.group(1))
+    k = (n.bit_length() + 7) // 8
+    if k < 128 or len(sig_bytes) != k:
+        return False, None
+    s = int.from_bytes(sig_bytes, "big")
+    if s <= 0 or s >= n:
+        return False, None
+    em = pow(s, e, n).to_bytes(k, "big")
+    if not em.startswith(b"\x00\x01"):
+        return False, None
+    sep_idx = em.find(b"\x00", 2)
+    if sep_idx < 10 or any(b != 0xFF for b in em[2:sep_idx]):
+        return False, None
+    digest_info = em[sep_idx + 1:]
+    for idx, prefix in enumerate(allowed_prefixes):
+        if digest_info == prefix + attr_hash:
+            return True, (idx == 1)  # True when missing-NULL emBridge quirk matched
+    return False, None
+
+
+def verify_embridge_fallback(pdf_path, password, ocsp_mode):
+    if not shutil.which("openssl") or not shutil.which("pdfsig"):
+        return None
+
+    try:
+        pdf_bytes = Path(pdf_path).read_bytes()
+    except OSError:
+        return None
+
+    byteranges = extract_byteranges(pdf_bytes)
+    if not byteranges:
+        return None
+
+    with tempfile.TemporaryDirectory(prefix="pdfv_fb_") as tmpdir:
+        tmp = Path(tmpdir)
+        dump_cmd = [shutil.which("pdfsig"), "-dump"]
+        if password:
+            dump_cmd.extend(["-upw", password])
+        dump_cmd.append(pdf_path)
+        subprocess.run(dump_cmd, cwd=tmpdir, capture_output=True, text=True, timeout=20)
+
+        sig_files = sorted(
+            tmp.glob("*.sig*"),
+            key=lambda p: int(re.search(r"\.sig(\d+)$", p.name).group(1)) if re.search(r"\.sig(\d+)$", p.name) else 0,
+        )
+        if not sig_files or len(sig_files) != len(byteranges):
+            return None
+
+        # Build trusted root CA bundle (ONLY user-trusted CERT_DIR + system CA bundle)
+        root_pems = []
+        if CERT_DIR and CERT_DIR.is_dir():
+            for pat in ("*.pem", "*.crt"):
+                for cf in sorted(CERT_DIR.glob(pat)):
+                    root_pems.extend(load_pem_certs_from_file(cf))
+        if SYS_CA and SYS_CA.is_file():
+            root_pems.extend(load_pem_certs_from_file(SYS_CA))
+        if not root_pems:
+            return None
+
+        cafile = tmp / "roots.pem"
+        cafile.write_text("\n".join(root_pems) + "\n")
+
+        # Load cached untrusted intermediates (NEVER added to roots.pem!)
+        inter_pems = {}
+        if INTER_DIR and INTER_DIR.is_dir():
+            for cf in sorted(INTER_DIR.glob("*.pem")):
+                for pem in load_pem_certs_from_file(cf):
+                    ci = parse_openssl_cert_info(pem)
+                    if ci and ci["subject"] != ci["issuer"]:
+                        inter_pems[ci["subject"]] = ci
+
+        sig_results = []
+        all_ok = True
+        any_missing_null = False
+        any_expired_after = False
+        any_revoked = False
+        any_untrusted = False
+        any_tampered = False
+        any_ocsp_unavail = False
+        missing_aia_offline = False
+
+        for idx, (sig_file, br) in enumerate(zip(sig_files, byteranges), 1):
+            a, b, c, d = br
+            if a != 0 or b <= 0 or c <= a + b or d <= 0 or c + d != len(pdf_bytes):
+                any_tampered = True
+                all_ok = False
+                break
+
+            try:
+                cms = parse_cms_signer(sig_file.read_bytes())
+            except Exception:
+                return None
+
+            if not cms["content_type_ok"] or cms["msg_digest"] is None:
+                return None
+            if cms["digest_oid"] not in DIGEST_OIDS:
+                return None
+            if cms["sig_alg_oid"] not in ("1.2.840.113549.1.1.1", "1.2.840.113549.1.1.11", "1.2.840.113549.1.1.12", "1.2.840.113549.1.1.13"):
+                return None
+
+            _, hash_fn, allowed_prefixes = DIGEST_OIDS[cms["digest_oid"]]
+            signed_data = pdf_bytes[a:a + b] + pdf_bytes[c:c + d]
+            actual_digest = hash_fn(signed_data).digest()
+            if actual_digest != cms["msg_digest"]:
+                any_tampered = True
+                all_ok = False
+                break
+
+            # Extract embedded certs from PKCS#7 blob
+            p_certs = subprocess.run(
+                ["openssl", "pkcs7", "-inform", "DER", "-in", str(sig_file), "-print_certs"],
+                capture_output=True,
+                text=True,
+            )
+            if p_certs.returncode != 0:
+                return None
+            emb_pems = re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", p_certs.stdout or "", re.S)
+            if not emb_pems:
+                return None
+
+            leaf = None
+            emb_infos = []
+            for pem in emb_pems:
+                ci = parse_openssl_cert_info(pem)
+                if not ci:
+                    continue
+                emb_infos.append(ci)
+                if cms["serial_hex"] and ci["serial"] == cms["serial_hex"]:
+                    leaf = ci
+            if leaf is None:
+                leaf = emb_infos[0]
+
+            # Strict RSA PKCS#1 v1.5 verification against SHA(SET signedAttrs)
+            attr_hash = hash_fn(cms["set_signed_attrs"]).digest()
+            rsa_ok, used_missing_null = verify_rsa_pkcs1_digestinfo(
+                leaf["pem"], cms["sig_bytes"], attr_hash, allowed_prefixes
+            )
+            if not rsa_ok:
+                any_tampered = True
+                all_ok = False
+                break
+            if used_missing_null:
+                any_missing_null = True
+
+            # Build untrusted intermediate pool (embedded non-leaf non-self-signed + cached)
+            local_inters = dict(inter_pems)
+            for ci in emb_infos:
+                if ci["serial"] != leaf["serial"] and ci["subject"] != ci["issuer"]:
+                    local_inters[ci["subject"]] = ci
+
+            # In online mode, auto-fetch missing intermediates via AIA (max 6 fetches, cache ONLY non-self-signed)
+            if ocsp_mode == "online":
+                queue = list(leaf["ca_issuers"])
+                seen_urls = set()
+                fetched = 0
+                while queue and fetched < 6:
+                    url = queue.pop(0)
+                    if url in seen_urls:
+                        continue
+                    seen_urls.add(url)
+                    pem_fetched = fetch_aia_cert(url)
+                    fetched += 1
+                    if not pem_fetched:
+                        continue
+                    fi = parse_openssl_cert_info(pem_fetched)
+                    if not fi or fi["subject"] == fi["issuer"]:
+                        continue  # Never cache self-signed Root CA from AIA
+                    if fi["subject"] not in local_inters:
+                        local_inters[fi["subject"]] = fi
+                        if INTER_DIR and INTER_DIR.is_dir():
+                            safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", fi["cn"] or fi["serial"])[:64]
+                            cache_path = INTER_DIR / f"{safe_name}.pem"
+                            try:
+                                if not cache_path.exists():
+                                    cache_path.write_text(fi["pem"] + "\n")
+                            except OSError:
+                                pass
+                        queue.extend(fi["ca_issuers"])
+
+            # Verify chain strictly against trusted roots ONLY
+            leaf_path = tmp / f"leaf_{idx}.pem"
+            leaf_path.write_text(leaf["pem"] + "\n")
+            inter_file = tmp / f"inters_{idx}.pem"
+            inter_file.write_text("\n".join(ci["pem"] for ci in local_inters.values()) + "\n")
+
+            verify_cmd = ["openssl", "verify", "-CAfile", str(cafile)]
+            if local_inters:
+                verify_cmd.extend(["-untrusted", str(inter_file)])
+            if cms["signing_dt"] is not None:
+                verify_cmd.extend(["-attime", str(int(cms["signing_dt"].timestamp()))])
+            verify_cmd.append(str(leaf_path))
+
+            pv = subprocess.run(verify_cmd, capture_output=True, text=True)
+            trusted = pv.returncode == 0 and f"{leaf_path}: OK" in (pv.stdout or "")
+
+            now_utc = datetime.datetime.now(datetime.timezone.utc)
+            expired_after = bool(leaf["not_after"] and now_utc > leaf["not_after"])
+            if trusted and expired_after:
+                any_expired_after = True
+
+            # Optional online OCSP check when issuer cert is available
+            revoked = False
+            if ocsp_mode == "offline":
+                ocsp_status = "SKIPPED_OFFLINE"
+            elif not trusted:
+                ocsp_status = "UNKNOWN"
+                if leaf["ca_issuers"] and leaf["issuer"] not in local_inters:
+                    missing_aia_offline = False
+            else:
+                ocsp_status = "UNAVAILABLE"
+                issuer_ci = local_inters.get(leaf["issuer"])
+                if issuer_ci and leaf["ocsp_urls"]:
+                    issuer_path = tmp / f"issuer_{idx}.pem"
+                    issuer_path.write_text(issuer_ci["pem"] + "\n")
+                    ocsp_cmd = [
+                        "openssl", "ocsp",
+                        "-issuer", str(issuer_path),
+                        "-cert", str(leaf_path),
+                        "-url", leaf["ocsp_urls"][0],
+                        "-no_nonce",
+                        "-CAfile", str(cafile),
+                    ]
+                    if local_inters:
+                        ocsp_cmd.extend(["-untrusted", str(inter_file)])
+                    try:
+                        po = subprocess.run(ocsp_cmd, capture_output=True, text=True, timeout=min(10, OCSP_TIMEOUT))
+                        o_out = ((po.stdout or "") + "\n" + (po.stderr or "")).lower()
+                        if f"{str(leaf_path).lower()}: revoked" in o_out:
+                            revoked = True
+                            trusted = False
+                            ocsp_status = "REVOKED"
+                        elif f"{str(leaf_path).lower()}: good" in o_out:
+                            ocsp_status = "CHECKED"
+                    except Exception:
+                        ocsp_status = "UNAVAILABLE"
+                if ocsp_status == "UNAVAILABLE":
+                    any_ocsp_unavail = True
+
+            if revoked:
+                any_revoked = True
+                all_ok = False
+            elif not trusted:
+                any_untrusted = True
+                all_ok = False
+                if ocsp_mode == "offline" and leaf["ca_issuers"]:
+                    missing_aia_offline = True
+
+            sig_time_str = ""
+            if cms["signing_dt"]:
+                sig_time_str = cms["signing_dt"].astimezone().strftime("%b %d %Y %H:%M:%S %Z")
+            note_bits = []
+            if used_missing_null:
+                note_bits.append("missing DigestInfo NULL (emBridge)")
+            if expired_after:
+                note_bits.append(f"cert expired {leaf['not_after'].strftime('%b %d %Y')} (valid at signing time)")
+
+            sig_results.append({
+                "field": f"Signature #{idx}",
+                "signer": leaf["cn"],
+                "issuer": leaf["issuer"] or "NSS/OpenSSL Trust Store",
+                "time": sig_time_str,
+                "intact": True,
+                "valid": True,
+                "trusted": trusted,
+                "revoked": revoked,
+                "ocsp_status": ocsp_status,
+                "note": "; ".join(note_bits),
+                "summary": "Strict RSA/CMS fallback: " + ("; ".join(note_bits) if note_bits else "OK"),
+            })
+
+        if any_tampered:
+            return None
+        if all_ok:
+            parts = []
+            if any_missing_null:
+                parts.append("Verified via strict emBridge fallback (missing DigestInfo NULL; SHA-256 + RSA + Root chain OK).")
+            else:
+                parts.append("Verified via strict OpenSSL/RSA fallback (SHA-256 + RSA + Root chain OK).")
+            if any_expired_after:
+                parts.append("Note: signer cert expired after signing time.")
+            if ocsp_mode == "offline":
+                parts.append("OCSP revocation check SKIPPED (offline mode).")
+            elif any_ocsp_unavail:
+                parts.append("OCSP response unavailable/inconclusive.")
+            return {
+                "status": "VERIFIED_TRUSTED",
+                "engine": "embridge-compat",
+                "ocsp_mode": ocsp_mode,
+                "message": " ".join(parts),
+                "signatures": sig_results,
+            }
+        if any_revoked:
+            return {
+                "status": "REVOKED_CERT",
+                "engine": "embridge-compat",
+                "ocsp_mode": ocsp_mode,
+                "message": "Signer certificate has been REVOKED!",
+                "signatures": sig_results,
+            }
+        if any_untrusted:
+            msg = "Crypto signature valid, but Root/intermediate CA chain could not be trusted."
+            if missing_aia_offline:
+                msg += " Run once in Online mode (--online) to auto-fetch & cache missing intermediate CA."
+            return {
+                "status": "UNTRUSTED_CA",
+                "engine": "embridge-compat",
+                "ocsp_mode": ocsp_mode,
+                "message": msg,
+                "signatures": sig_results,
+            }
+        return None
+
+
 def main():
     check_pdf_access(PDF_IN, PDF_PASS)
 
@@ -747,6 +1376,11 @@ def main():
             "status": "MISSING_VERIFIER",
             "message": "pdfsig (poppler) is not installed. Run: pkg install poppler",
         }, 3)
+
+    if verify_res.get("status") == "INVALID_SIGNATURE":
+        fb_res = verify_embridge_fallback(PDF_IN, PDF_PASS, OCSP_MODE)
+        if fb_res is not None:
+            verify_res = fb_res
 
     if MODE == "verify":
         out_json(verify_res)
@@ -809,6 +1443,8 @@ mode_lbl = "ONLINE (OCSP + AIA)" if ocsp_mode == "ONLINE" else "OFFLINE (No OCSP
 
 print(f"{col}{icon} Status  :{RESET} {col}{status}{RESET}")
 print(f"{mode_col}• Mode    :{RESET} {mode_col}{mode_lbl}{RESET}")
+if d.get("engine"):
+    print(f"{DIM}• Engine  :{RESET} {d.get('engine')}")
 print(f"{CYAN}ℹ Details :{RESET} {d.get('message')}")
 for idx, s in enumerate(d.get("signatures", []), 1):
     t_str = f"{GREEN}True{RESET}" if s.get("trusted") else f"{RED}False{RESET}"
@@ -822,6 +1458,8 @@ for idx, s in enumerate(d.get("signatures", []), 1):
     print(f"  Signer  : {s.get('signer')}")
     print(f"  Issuer  : {s.get('issuer')}")
     print(f"  Time    : {s.get('time') or 'N/A'}")
+    if s.get("note"):
+        print(f"  Note    : {YELLOW}{s.get('note')}{RESET}")
     print(f"  Checks  : Intact={i_str} | Valid={v_str} | Trusted={t_str} | Revoked={r_str} | OCSP={o_col}{o_val}{RESET}")
 PYEOF
 }

@@ -11,6 +11,7 @@
 ## Features
 
 - **Online / Offline Verification Mode:** Defaults to **Online** (`pdfsig -aia` with live OCSP revocation checking & timeout), with an easy toggle or `--offline` flag (`pdfsig -no-ocsp`) for fast local NSS DB verification when offline or when a CA OCSP server is down.
+- **Strict `emBridge` Compatibility Fallback:** Some Indian Govt PDFs signed with `emBridge` omit the optional ASN.1 `NULL` (`05 00`) parameter in RSA PKCS#1 v1.5 `DigestInfo`, causing strict `pdfsig` to fail. When that happens, the script runs a strict pure-Python/OpenSSL check (full `ByteRange` SHA-256 + RSA math + trusted Root CA chain via cached intermediates in `~/.config/pdf-verify/intermediates/`, never promoted to Root trust). Any tampered byte or untrusted chain is still blocked.
 - **Verify-Before-Stamp Guard:** Only stamps a green tick when the signature is `VERIFIED_TRUSTED`. Unverified, tampered, revoked, or untrusted PDFs are blocked.
 - **Smart Green-Tick Stamp:** Uses `mutool run` to locate `/Sig` widget annotations, update Adobe appearance icons/labels (`Signature Not Verified` → `Signature Valid` + green checkmark), or draw a clean vector fallback badge.
 - **Print-Ready Output:** Flattens `AcroForm`, decrypts password-protected PDFs for printing, and saves copies to `verified_prints/` (original signed PDF stays untouched).
