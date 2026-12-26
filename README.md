@@ -41,6 +41,32 @@ chmod +x pdf-verify-print.sh
 PDF_OCSP_TIMEOUT=15 ./pdf-verify-print.sh document.pdf
 ```
 
+### Interactive Menu Guide
+
+- **Verify & Create Green-Tick Print PDF:** Pick a PDF (`fzf`), verify it, save `verified_prints/<name>_verified_print.pdf`, and print/open via `termux-open` or CUPS.
+- **Batch Verify Folder:** Verify and stamp all PDFs inside a folder.
+- **Quick Verify Only:** Check signature status without creating a print copy.
+- **Switch Mode:** Toggle between `ONLINE (OCSP + AIA)` and `OFFLINE (No OCSP)` — preference is saved in `~/.config/pdf-verify/ocsp_mode`.
+- **Manage Trusted Root CAs:** Import, download, sync, or list custom Root CA certificates.
+- **Wi-Fi Printer Setup:** Add an IPP Everywhere printer (e.g. Epson) using `cups`.
+
+## Adding Trusted Root CAs
+
+PDFs only contain the signer's public certificate and signature — Root CA trust always comes from your local NSS store (`~/.config/pdf-verify/nssdb/cert9.db`).
+
+1. **Automatic (Default):** On first run, the script automatically loads NSS builtin roots (`libnssckbi.so`) and downloads `CCAIndia2022.cer` from `cca.gov.in` into `~/.config/pdf-verify/certs/CCAIndia2022.pem`.
+2. **Import Local File (Recommended for extra CAs):**
+   - Download the official `.cer` / `.crt` / `.pem` / `.der` Root CA file.
+   - Open the script → **Manage Trusted Root CAs (CCA / Govt)** → **Import Local .cer/.crt/.pem Certificate**.
+   - Select the file — it is auto-converted to PEM and synced to the NSS DB.
+3. **Manual Copy + Sync (CLI):**
+   ```bash
+   cp my-root-ca.pem ~/.config/pdf-verify/certs/   # .pem or .crt
+   ```
+   Then run **Manage Trusted Root CAs** → **Sync All Certs to NSS DB (certutil)**.
+
+Use **List Installed Certificates** anytime to view custom certificates in `~/.config/pdf-verify/certs/`.
+
 ## Note
 
 - **Paper prints only:** `*_verified_print.pdf` is flattened and decrypted for printing, so it does **not** retain the cryptographic signature. Always keep and submit the **original signed PDF** for electronic/online verification.
