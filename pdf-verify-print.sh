@@ -1424,43 +1424,133 @@ json_field() {
 
 display_verification_details() {
     local json="$1"
-    JSON_DATA="$json" python3 - <<'PYEOF'
-import json, os
+    local term_cols="${TERM_COLS:-}"
+    if [[ -z "$term_cols" ]]; then
+        local stty_out=""
+        stty_out=$(stty size </dev/tty 2>/dev/null || stty size 2>/dev/null || true)
+        if [[ "$stty_out" =~ ^[0-9]+[[:space:]]+([0-9]+)$ ]]; then
+            term_cols="${BASH_REMATCH[1]}"
+        fi
+    fi
+    JSON_DATA="$json" TERM_COLS="$term_cols" python3 - <<'PYEOF'
+import json
+import os
+import shutil
+import textwrap
+
 d = json.loads(os.environ["JSON_DATA"])
 status = d.get("status", "UNKNOWN")
-GREEN = "\033[1;32m"
-YELLOW = "\033[1;33m"
-RED = "\033[1;31m"
-CYAN = "\033[36m"
-DIM = "\033[90m"
-RESET = "\033[0m"
+
+# Resolve terminal width (prefer stty size passed via TERM_COLS)
+raw_cols = os.environ.get("TERM_COLS", "").strip()
+try:
+    cols = int(raw_cols) if raw_cols else shutil.get_terminal_size((80, 24)).columns
+except ValueError:
+    cols = shutil.get_terminal_size((80, 24)).columns
+cols = max(36, cols)
+
+# Dracula-friendly ANSI palette (borderless tabular styling)
+BOLD    = "\033[1m"
+GREEN   = "\033[1;32m"
+YELLOW  = "\033[1;33m"
+RED     = "\033[1;31m"
+CYAN    = "\033[36m"
+PURPLE  = "\033[1;35m"
+TEXT    = "\033[37m"
+DIM     = "\033[90m"
+RESET   = "\033[0m"
 
 col = GREEN if status == "VERIFIED_TRUSTED" else (YELLOW if status in ("UNTRUSTED_CA", "OCSP_TIMEOUT") else RED)
-icon = "✔" if status == "VERIFIED_TRUSTED" else ("" if status in ("UNTRUSTED_CA", "OCSP_TIMEOUT") else "✖")
+icon = "✔" if status == "VERIFIED_TRUSTED" else ("⚠" if status in ("UNTRUSTED_CA", "OCSP_TIMEOUT") else "✖")
 ocsp_mode = d.get("ocsp_mode", "online").upper()
 mode_col = CYAN if ocsp_mode == "ONLINE" else YELLOW
 mode_lbl = "ONLINE (OCSP + AIA)" if ocsp_mode == "ONLINE" else "OFFLINE (No OCSP - Revocation Skipped)"
 
-print(f"{col}{icon} Status  :{RESET} {col}{status}{RESET}")
-print(f"{mode_col}• Mode    :{RESET} {mode_col}{mode_lbl}{RESET}")
+# Column geometry based on stty width
+indent = "  "
+label_w = 8 if cols < 50 else 9
+gap = "  "
+val_w = max(18, cols - len(indent) - label_w - len(gap))
+cont_pad = " " * (len(indent) + label_w + len(gap))
+
+def row(label, value, color="", wrap=True, label_color=DIM):
+    val = str(value)
+    if wrap:
+        lines = textwrap.wrap(val, width=val_w, break_long_words=True, break_on_hyphens=False) or [""]
+    else:
+        lines = [val]
+    lbl = f"{label:<{label_w}}"
+    first_val = f"{color}{lines[0]}{RESET}" if color else f"{TEXT}{lines[0]}{RESET}"
+    print(f"{indent}{label_color}{lbl}{RESET}{gap}{first_val}")
+    for extra in lines[1:]:
+        ev = f"{color}{extra}{RESET}" if color else f"{TEXT}{extra}{RESET}"
+        print(f"{cont_pad}{ev}")
+
+# Header (no borders)
+print(f"{col}{icon}  {status}{RESET}")
+row("Mode", mode_lbl, mode_col)
 if d.get("engine"):
-    print(f"{DIM}• Engine  :{RESET} {d.get('engine')}")
-print(f"{CYAN}ℹ Details :{RESET} {d.get('message')}")
+    row("Engine", d.get("engine"), DIM)
+row("Details", d.get("message") or "", TEXT)
+
+# Signatures section
 for idx, s in enumerate(d.get("signatures", []), 1):
-    t_str = f"{GREEN}True{RESET}" if s.get("trusted") else f"{RED}False{RESET}"
-    i_str = f"{GREEN}True{RESET}" if s.get("intact") else f"{RED}False{RESET}"
-    v_str = f"{GREEN}True{RESET}" if s.get("valid") else f"{RED}False{RESET}"
-    r_val = s.get("revoked", False)
-    r_str = f"{RED}True{RESET}" if r_val else f"{GREEN}False{RESET}"
-    o_val = s.get("ocsp_status", "UNKNOWN")
-    o_col = GREEN if o_val == "CHECKED" else (RED if o_val == "REVOKED" else YELLOW)
-    print(f"{DIM}• Signature #{idx} ({s.get('field')}){RESET}")
-    print(f"  Signer  : {s.get('signer')}")
-    print(f"  Issuer  : {s.get('issuer')}")
-    print(f"  Time    : {s.get('time') or 'N/A'}")
+    print("")
+    field = s.get("field") or f"Signature #{idx}"
+    title = field if field.lower().startswith("signature") else f"Signature #{idx}  {field}"
+    print(f"{indent}{PURPLE}{title}{RESET}")
+
+    row("Signer", s.get("signer") or "Unknown", BOLD)
+    row("Issuer", s.get("issuer") or "N/A", TEXT)
+    row("Time", s.get("time") or "N/A", TEXT)
     if s.get("note"):
-        print(f"  Note    : {YELLOW}{s.get('note')}{RESET}")
-    print(f"  Checks  : Intact={i_str} | Valid={v_str} | Trusted={t_str} | Revoked={r_str} | OCSP={o_col}{o_val}{RESET}")
+        row("Note", s.get("note"), YELLOW)
+
+    # Borderless responsive Checks grid
+    intact_b = bool(s.get("intact"))
+    valid_b = bool(s.get("valid"))
+    trusted_b = bool(s.get("trusted"))
+    revoked_b = bool(s.get("revoked", False))
+    ocsp_val = str(s.get("ocsp_status", "UNKNOWN"))
+
+    checks = [
+        ("Intact",  "True" if intact_b else "False",   GREEN if intact_b else RED),
+        ("Valid",   "True" if valid_b else "False",    GREEN if valid_b else RED),
+        ("Trusted", "True" if trusted_b else "False",  GREEN if trusted_b else RED),
+        ("Revoked", "True" if revoked_b else "False",  RED if revoked_b else GREEN),
+        ("OCSP",    ocsp_val, GREEN if ocsp_val == "CHECKED" else (RED if ocsp_val == "REVOKED" else YELLOW)),
+    ]
+
+    # Measure formatted width without ANSI codes
+    plain_items = [f"{k} {v}" for k, v, _ in checks]
+    one_line_w = sum(len(x) for x in plain_items) + 3 * (len(plain_items) - 1)
+
+    lbl = f"{'Checks':<{label_w}}"
+    if one_line_w <= val_w:
+        rendered = "   ".join(f"{DIM}{k}{RESET} {c}{v}{RESET}" for k, v, c in checks)
+        print(f"{indent}{DIM}{lbl}{RESET}{gap}{rendered}")
+    elif val_w >= 34:
+        # 2-column borderless grid aligned cleanly
+        c1_k = max(len(k) for k, _, _ in checks[::2])
+        c1_v = max(len(v) for _, v, _ in checks[::2])
+        c2_k = max(len(k) for k, _, _ in checks[1::2])
+        pairs = list(zip(checks[::2], checks[1::2] + [None]))
+        for r_i, (left, right) in enumerate(pairs):
+            prefix = f"{indent}{DIM}{lbl}{RESET}{gap}" if r_i == 0 else cont_pad
+            lk, lv, lc = left
+            left_s = f"{DIM}{lk:<{c1_k}}{RESET} {lc}{lv:<{c1_v}}{RESET}"
+            if right is not None:
+                rk, rv, rc = right
+                right_s = f"    {DIM}{rk:<{c2_k}}{RESET} {rc}{rv}{RESET}"
+            else:
+                right_s = ""
+            print(f"{prefix}{left_s}{right_s}")
+    else:
+        # Narrow mobile screen: crisp stacked key-value pairs
+        kw = max(len(k) for k, _, _ in checks)
+        for r_i, (ck, cv, cc) in enumerate(checks):
+            prefix = f"{indent}{DIM}{lbl}{RESET}{gap}" if r_i == 0 else cont_pad
+            print(f"{prefix}{DIM}{ck:<{kw}}{RESET}  {cc}{cv}{RESET}")
 PYEOF
 }
 
