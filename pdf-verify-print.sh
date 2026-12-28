@@ -247,16 +247,57 @@ def out_json(data, exit_code=0):
 def check_pdf_access(path, password):
     pdfinfo_bin = shutil.which("pdfinfo")
     if pdfinfo_bin:
-        cmd = [pdfinfo_bin]
-        if password:
-            cmd.extend(["-upw", password])
-        cmd.append(path)
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        err = (proc.stderr or "") + "\n" + (proc.stdout or "")
-        if "Incorrect password" in err:
-            if not password:
+        try:
+            cmd = [pdfinfo_bin]
+            if password:
+                cmd.extend(["-upw", password])
+            cmd.append(path)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            err = (proc.stderr or "") + "\n" + (proc.stdout or "")
+            if "Incorrect password" in err:
+                if not password:
+                    out_json({"status": "PASSWORD_REQUIRED", "message": "PDF is password-protected."})
+                out_json({"status": "WRONG_PASSWORD", "message": "Incorrect PDF password."})
+            if proc.returncode == 0:
+                return
+        except Exception:
+            pass
+
+    # Fallback password check via mutool (if pdfinfo is missing or errored)
+    mutool_bin = shutil.which("mutool")
+    if mutool_bin:
+        js = (
+            "var doc = new PDFDocument(scriptArgs[0]);\n"
+            "if (doc.needsPassword()) {\n"
+            "    if (!scriptArgs[1]) print('PW:REQUIRED');\n"
+            "    else if (!doc.authenticatePassword(scriptArgs[1])) print('PW:WRONG');\n"
+            "    else print('PW:OK');\n"
+            "} else { print('PW:OK'); }\n"
+        )
+        js_path = None
+        try:
+            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as tf:
+                tf.write(js)
+                js_path = tf.name
+            proc = subprocess.run(
+                [mutool_bin, "run", js_path, path, password or ""],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            if "PW:REQUIRED" in out:
                 out_json({"status": "PASSWORD_REQUIRED", "message": "PDF is password-protected."})
-            out_json({"status": "WRONG_PASSWORD", "message": "Incorrect PDF password."})
+            if "PW:WRONG" in out:
+                out_json({"status": "WRONG_PASSWORD", "message": "Incorrect PDF password."})
+        except Exception:
+            pass
+        finally:
+            if js_path:
+                try:
+                    os.unlink(js_path)
+                except OSError:
+                    pass
 
 
 def stamp_with_mutool(in_path, out_path, password, sig_results, corner):
@@ -743,6 +784,14 @@ def verify_with_pdfsig(path, password, ocsp_mode):
             "message": f"Online OCSP/AIA verification timed out after {OCSP_TIMEOUT}s. Check internet or retry in Offline mode (--offline).",
             "signatures": [],
         }
+    except Exception as exc:
+        return {
+            "status": "ERROR",
+            "engine": "pdfsig",
+            "ocsp_mode": ocsp_mode,
+            "message": f"pdfsig execution error: {exc}",
+            "signatures": [],
+        }
 
     output = (proc.stdout or "") + "\n" + (proc.stderr or "")
     return parse_pdfsig_output(output, ocsp_mode)
@@ -1074,8 +1123,36 @@ def verify_rsa_pkcs1_digestinfo(leaf_pem, sig_bytes, attr_hash, allowed_prefixes
     return False, None
 
 
-def verify_embridge_fallback(pdf_path, password, ocsp_mode):
-    if not shutil.which("openssl") or not shutil.which("pdfsig"):
+def extract_cms_blobs_from_byteranges(pdf_bytes, byteranges):
+    """Extract raw DER CMS blobs directly from /ByteRange gaps (no pdfsig required)."""
+    blobs = []
+    for a, b, c, d in byteranges:
+        if a != 0 or b <= 0 or c <= a + b or d <= 0 or c + d > len(pdf_bytes):
+            return None
+        gap = pdf_bytes[a + b:c].strip()
+        if not (gap.startswith(b"<") and gap.endswith(b">")):
+            return None
+        hex_clean = re.sub(rb"\s+", b"", gap[1:-1])
+        if not hex_clean or len(hex_clean) % 2 != 0:
+            return None
+        try:
+            raw = bytes.fromhex(hex_clean.decode("ascii"))
+        except Exception:
+            return None
+        # Trim zero-padding cleanly using the outer DER SEQUENCE length
+        try:
+            _, _, vend, _ = der_read_tlv(raw, 0)
+            blobs.append(raw[:vend])
+        except Exception:
+            trimmed = raw.rstrip(b"\x00")
+            if not trimmed:
+                return None
+            blobs.append(trimmed)
+    return blobs
+
+
+def verify_embridge_fallback(pdf_path, password, ocsp_mode, report_tampered=False):
+    if not shutil.which("openssl"):
         return None
 
     try:
@@ -1089,17 +1166,29 @@ def verify_embridge_fallback(pdf_path, password, ocsp_mode):
 
     with tempfile.TemporaryDirectory(prefix="pdfv_fb_") as tmpdir:
         tmp = Path(tmpdir)
-        dump_cmd = [shutil.which("pdfsig"), "-dump"]
-        if password:
-            dump_cmd.extend(["-upw", password])
-        dump_cmd.append(pdf_path)
-        subprocess.run(dump_cmd, cwd=tmpdir, capture_output=True, text=True, timeout=20)
 
-        sig_files = sorted(
-            tmp.glob("*.sig*"),
-            key=lambda p: int(re.search(r"\.sig(\d+)$", p.name).group(1)) if re.search(r"\.sig(\d+)$", p.name) else 0,
-        )
-        if not sig_files or len(sig_files) != len(byteranges):
+        # Prefer pure-Python /ByteRange extraction (works even if poppler/pdfsig is missing or broken)
+        sig_blobs = extract_cms_blobs_from_byteranges(pdf_bytes, byteranges)
+        if not sig_blobs or len(sig_blobs) != len(byteranges):
+            # Secondary extraction via pdfsig -dump if available
+            sig_blobs = None
+            pdfsig_bin = shutil.which("pdfsig")
+            if pdfsig_bin:
+                try:
+                    dump_cmd = [pdfsig_bin, "-dump"]
+                    if password:
+                        dump_cmd.extend(["-upw", password])
+                    dump_cmd.append(pdf_path)
+                    subprocess.run(dump_cmd, cwd=tmpdir, capture_output=True, text=True, timeout=20)
+                    sig_files = sorted(
+                        tmp.glob("*.sig*"),
+                        key=lambda p: int(re.search(r"\.sig(\d+)$", p.name).group(1)) if re.search(r"\.sig(\d+)$", p.name) else 0,
+                    )
+                    if sig_files and len(sig_files) == len(byteranges):
+                        sig_blobs = [sf.read_bytes() for sf in sig_files]
+                except Exception:
+                    sig_blobs = None
+        if not sig_blobs:
             return None
 
         # Build trusted root CA bundle (ONLY user-trusted CERT_DIR + system CA bundle)
@@ -1135,7 +1224,7 @@ def verify_embridge_fallback(pdf_path, password, ocsp_mode):
         any_ocsp_unavail = False
         missing_aia_offline = False
 
-        for idx, (sig_file, br) in enumerate(zip(sig_files, byteranges), 1):
+        for idx, (sig_der, br) in enumerate(zip(sig_blobs, byteranges), 1):
             a, b, c, d = br
             if a != 0 or b <= 0 or c <= a + b or d <= 0 or c + d != len(pdf_bytes):
                 any_tampered = True
@@ -1143,7 +1232,7 @@ def verify_embridge_fallback(pdf_path, password, ocsp_mode):
                 break
 
             try:
-                cms = parse_cms_signer(sig_file.read_bytes())
+                cms = parse_cms_signer(sig_der)
             except Exception:
                 return None
 
@@ -1153,6 +1242,9 @@ def verify_embridge_fallback(pdf_path, password, ocsp_mode):
                 return None
             if cms["sig_alg_oid"] not in ("1.2.840.113549.1.1.1", "1.2.840.113549.1.1.11", "1.2.840.113549.1.1.12", "1.2.840.113549.1.1.13"):
                 return None
+
+            sig_file = tmp / f"sig_{idx}.der"
+            sig_file.write_bytes(sig_der)
 
             _, hash_fn, allowed_prefixes = DIGEST_OIDS[cms["digest_oid"]]
             signed_data = pdf_bytes[a:a + b] + pdf_bytes[c:c + d]
@@ -1324,14 +1416,24 @@ def verify_embridge_fallback(pdf_path, password, ocsp_mode):
                 "summary": "Strict RSA/CMS fallback: " + ("; ".join(note_bits) if note_bits else "OK"),
             })
 
+        engine_name = "embridge-compat" if any_missing_null else "openssl-fallback"
+
         if any_tampered:
+            if report_tampered:
+                return {
+                    "status": "INVALID_SIGNATURE",
+                    "engine": engine_name,
+                    "ocsp_mode": ocsp_mode,
+                    "message": "Signature invalid or document modified after signing!",
+                    "signatures": sig_results,
+                }
             return None
         if all_ok:
             parts = []
             if any_missing_null:
                 parts.append("Verified via strict emBridge fallback (missing DigestInfo NULL; SHA-256 + RSA + Root chain OK).")
             else:
-                parts.append("Verified via strict OpenSSL/RSA fallback (SHA-256 + RSA + Root chain OK).")
+                parts.append("Verified via strict OpenSSL/RSA fallback (hash + RSA + Root chain OK).")
             if any_expired_after:
                 parts.append("Note: signer cert expired after signing time.")
             if ocsp_mode == "offline":
@@ -1340,7 +1442,7 @@ def verify_embridge_fallback(pdf_path, password, ocsp_mode):
                 parts.append("OCSP response unavailable/inconclusive.")
             return {
                 "status": "VERIFIED_TRUSTED",
-                "engine": "embridge-compat",
+                "engine": engine_name,
                 "ocsp_mode": ocsp_mode,
                 "message": " ".join(parts),
                 "signatures": sig_results,
@@ -1348,7 +1450,7 @@ def verify_embridge_fallback(pdf_path, password, ocsp_mode):
         if any_revoked:
             return {
                 "status": "REVOKED_CERT",
-                "engine": "embridge-compat",
+                "engine": engine_name,
                 "ocsp_mode": ocsp_mode,
                 "message": "Signer certificate has been REVOKED!",
                 "signatures": sig_results,
@@ -1359,7 +1461,7 @@ def verify_embridge_fallback(pdf_path, password, ocsp_mode):
                 msg += " Run once in Online mode (--online) to auto-fetch & cache missing intermediate CA."
             return {
                 "status": "UNTRUSTED_CA",
-                "engine": "embridge-compat",
+                "engine": engine_name,
                 "ocsp_mode": ocsp_mode,
                 "message": msg,
                 "signatures": sig_results,
@@ -1372,13 +1474,23 @@ def main():
 
     verify_res = verify_with_pdfsig(PDF_IN, PDF_PASS, OCSP_MODE)
     if verify_res is None:
-        out_json({
-            "status": "MISSING_VERIFIER",
-            "message": "pdfsig (poppler) is not installed. Run: pkg install poppler",
-        }, 3)
-
-    if verify_res.get("status") == "INVALID_SIGNATURE":
-        fb_res = verify_embridge_fallback(PDF_IN, PDF_PASS, OCSP_MODE)
+        # poppler (pdfsig) missing: try pure-Python/OpenSSL engine
+        fb_res = verify_embridge_fallback(PDF_IN, PDF_PASS, OCSP_MODE, report_tampered=True)
+        if fb_res is not None:
+            verify_res = fb_res
+        else:
+            out_json({
+                "status": "MISSING_VERIFIER",
+                "message": "pdfsig (poppler) is not installed and OpenSSL fallback could not parse signature. Run: pkg install poppler openssl-tool",
+            }, 3)
+    elif verify_res.get("status") == "ERROR":
+        # poppler (pdfsig) failed/errored: try pure-Python/OpenSSL engine
+        fb_res = verify_embridge_fallback(PDF_IN, PDF_PASS, OCSP_MODE, report_tampered=True)
+        if fb_res is not None:
+            verify_res = fb_res
+    elif verify_res.get("status") == "INVALID_SIGNATURE":
+        # Strict emBridge / missing-NULL DigestInfo compatibility check
+        fb_res = verify_embridge_fallback(PDF_IN, PDF_PASS, OCSP_MODE, report_tampered=False)
         if fb_res is not None:
             verify_res = fb_res
 
