@@ -17,15 +17,37 @@
 - **Print-Ready Output:** Flattens `AcroForm`, decrypts password-protected PDFs for printing, and saves copies to `verified_prints/` (original signed PDF stays untouched).
 - **Termux TUI & Printing:** Built with `gum`, `fzf`, and `fd`. Supports single & batch verification, CA management, Android printing (`termux-open`), and Wi-Fi IPP printers via `cups` (`lp`).
 
-## Install (Termux)
+## Setup Before Verifying PDFs
 
-```bash
-pkg update -y && pkg install -y python openssl-tool poppler nss-utils mupdf-tools figlet fzf fd ca-certificates gum
-# Optional: Wi-Fi printing
-pkg install -y cups
-```
+<p align="center">
+  <img src="assets/setup-steps.jpg" alt="4 quick one-time setup steps in Android Termux" width="100%" />
+</p>
+
+1. **Install Required Termux Packages** (no `pip` needed):
+   ```bash
+   pkg update -y && pkg install -y python openssl-tool poppler nss-utils mupdf-tools figlet fzf fd ca-certificates gum curl tar xz-utils
+   # Optional: Wi-Fi IPP printing
+   pkg install -y cups
+   ```
+2. **Grant Storage Access** (so the `fzf` picker can find PDFs in `~/storage/downloads` / `~/storage/shared/Download`):
+   ```bash
+   termux-setup-storage
+   ```
+3. **Setup Nerd Font (for TUI icons):**
+   Run `./pdf-verify-print.sh` → **Install / Check Required Packages** to automatically download `UbuntuNerdFont-Regular.ttf` into a Termux temp dir, install it to `~/.termux/font.ttf` (with `.bak` backup if a font already exists), and reload Termux settings.
+4. **Root CA Trust:**
+   On first run, the script automatically loads NSS builtin roots (`libnssckbi.so`) and downloads `CCAIndia2022.cer` from `cca.gov.in` (see [Adding Trusted Root CAs](#adding-trusted-root-cas) below).
+
+### External Apps & Termux Add-ons
+
+- **`Termux:API` / `Termux:Styling`:** Not required. `termux-open` and `termux-reload-settings` come from base **`termux-tools`**.
+- **Opening & Printing via `termux-open`:** Install any Android PDF Viewer (e.g., Google Drive PDF Viewer, Adobe Acrobat, MuPDF) plus an Android Print Service plugin (Default Print Service, Mopria, or Epson Print Enabler). You do **not** need `allow-external-apps = true` in `~/.termux/termux.properties` for `termux-open`.
 
 ## Usage
+
+<p align="center">
+  <img src="assets/workflow-print.jpg" alt="Verify, stamp, and print workflow" width="100%" />
+</p>
 
 ```bash
 chmod +x pdf-verify-print.sh
@@ -50,6 +72,7 @@ PDF_OCSP_TIMEOUT=15 ./pdf-verify-print.sh document.pdf
 - **Switch Mode:** Toggle between `ONLINE (OCSP + AIA)` and `OFFLINE (No OCSP)` — preference is saved in `~/.config/pdf-verify/ocsp_mode`.
 - **Manage Trusted Root CAs:** Import, download, sync, or list custom Root CA certificates.
 - **Wi-Fi Printer Setup:** Add an IPP Everywhere printer (e.g. Epson) using `cups`.
+- **Install / Check Required Packages:** Check/install native Termux packages, optional `cups`, and download/install **Ubuntu Nerd Font Regular** to `~/.termux/font.ttf`.
 
 ## Adding Trusted Root CAs
 

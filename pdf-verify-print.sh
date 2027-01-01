@@ -143,6 +143,80 @@ pause_prompt() {
 # ------------------------------------------------------------------------------
 # 4. Dependency Installer & Checker
 # ------------------------------------------------------------------------------
+setup_nerd_font() {
+    local termux_dir="$HOME/.termux"
+    local font_dest="$termux_dir/font.ttf"
+    local font_name="UbuntuNerdFont-Regular.ttf"
+    local font_url="https://github.com/ryanoasis/nerd-fonts/releases/latest/download/Ubuntu.tar.xz"
+    local prompt_msg="Download & install Ubuntu Nerd Font Regular (~/.termux/font.ttf) for icons?"
+
+    if [[ -f "$font_dest" ]]; then
+        echo -e "\e[32m[✔]\e[0m Custom Termux font already set ($font_dest)"
+        prompt_msg="Replace existing ~/.termux/font.ttf with Ubuntu Nerd Font Regular? (backup saved)"
+    else
+        echo -e "\e[33m[!]\e[0m No custom Nerd Font found at $font_dest (icons may show as boxes)"
+    fi
+
+    if ! gum confirm "$prompt_msg"; then
+        return 0
+    fi
+
+    if ! command -v curl >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1 || ! command -v xz >/dev/null 2>&1; then
+        notify_box "${THEME[warning]}" "Missing download/extract tool" "Install required tools first: pkg install curl tar xz-utils"
+        return 1
+    fi
+
+    local tmp_base="${TMPDIR:-${PREFIX:-/usr}/tmp}"
+    mkdir -p "$tmp_base"
+    local tmp_dir=""
+    if ! tmp_dir=$(mktemp -d "$tmp_base/pdf-verify-font.XXXXXX"); then
+        notify_box "${THEME[error]}" "Failed to create temp directory in $tmp_base"
+        return 1
+    fi
+
+    local archive="$tmp_dir/Ubuntu.tar.xz"
+    if ! gum spin --spinner="points" --title=" Downloading Ubuntu Nerd Font..." -- \
+        curl -fsSL --max-time 60 "$font_url" -o "$archive"; then
+        rm -rf "$tmp_dir"
+        notify_box "${THEME[error]}" "Failed to download Ubuntu Nerd Font" "Check internet connection and retry."
+        return 1
+    fi
+
+    if ! gum spin --spinner="points" --title=" Extracting $font_name..." -- \
+        tar -xJf "$archive" -C "$tmp_dir" "$font_name"; then
+        rm -rf "$tmp_dir"
+        notify_box "${THEME[error]}" "Failed to extract $font_name from archive"
+        return 1
+    fi
+
+    if [[ ! -s "$tmp_dir/$font_name" ]]; then
+        rm -rf "$tmp_dir"
+        notify_box "${THEME[error]}" "Extracted font file is missing or empty"
+        return 1
+    fi
+
+    mkdir -p "$termux_dir"
+    if [[ -f "$font_dest" ]]; then
+        cp -f "$font_dest" "$termux_dir/font.ttf.bak" || true
+    fi
+
+    if ! cp -f "$tmp_dir/$font_name" "$font_dest"; then
+        rm -rf "$tmp_dir"
+        notify_box "${THEME[error]}" "Failed to install font to $font_dest"
+        return 1
+    fi
+
+    rm -rf "$tmp_dir"
+    if command -v termux-reload-settings >/dev/null 2>&1; then
+        termux-reload-settings >/dev/null 2>&1 || true
+    fi
+
+    local msg="Installed: $font_dest ($font_name)"
+    [[ -f "$termux_dir/font.ttf.bak" ]] && msg+=$'\n'"Backup   : $termux_dir/font.ttf.bak"
+    msg+=$'\n'"Restart Termux if icons do not refresh immediately."
+    notify_box "${THEME[success]}" "Ubuntu Nerd Font installed!" "$msg"
+}
+
 install_dependencies() {
     draw_header
     echo "Checking native Termux dependencies (no pip required)..."
@@ -182,6 +256,9 @@ install_dependencies() {
             notify_box "${THEME[error]}" "Failed to install cups"
         }
     fi
+
+    echo ""
+    setup_nerd_font || true
 
     notify_box "${THEME[success]}" "Dependency check finished!"
     pause_prompt
